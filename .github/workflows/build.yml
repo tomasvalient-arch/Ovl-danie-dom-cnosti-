@@ -2,7 +2,7 @@ name: Zostaviť APK a Domov PC
 
 on:
   push:
-    branches: [main, master, pc-ovladanie]
+    branches: [main, master, pc-ovladanie, scenes-build]
   workflow_dispatch:
 
 permissions:
