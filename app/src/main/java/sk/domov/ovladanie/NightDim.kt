@@ -268,6 +268,14 @@ object NightDim {
     fun summary(rule: DimRule): String =
         windowText(rule) + " · ${rule.percent} % · " + (rule.dayPercent?.let { "potom $it %" } ?: "potom pôvodný jas")
 
+    /** Čo sa stane najbližšie, do obrazovky pravidla: „Najbližšie sa jas zníži dnes o 23:00.“ (null = pravidlo nič nerobí). */
+    fun statusText(rule: DimRule, now: LocalDateTime): String? {
+        if (!rule.enabled || rule.targets.isEmpty() || rule.fromMin == rule.toMin) return null
+        if (windowKey(rule, now) != null) return "Okno práve beží – svetlá sa vrátia o ${clock(rule.toMin)}."
+        val todayStart = now.toLocalDate().atTime(rule.fromMin / 60, rule.fromMin % 60)
+        return "Najbližšie sa jas zníži " + (if (todayStart.isAfter(now)) "dnes" else "zajtra") + " o ${clock(rule.fromMin)}."
+    }
+
     fun lightsText(n: Int): String = when (n) {
         0 -> "bez svetiel"
         1 -> "1 svetlo"

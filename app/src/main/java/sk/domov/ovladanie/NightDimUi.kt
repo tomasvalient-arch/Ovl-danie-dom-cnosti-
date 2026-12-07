@@ -149,6 +149,15 @@ private fun NightDimEditBody(vm: HomeViewModel, rule: DimRule, onBack: () -> Uni
                 DialogPickRow(Sym.schedule, "Od", NightDim.clock(rule.fromMin)) { pickFrom = true }
                 DialogPickRow(Sym.schedule, "Do", NightDim.clock(rule.toMin)) { pickTo = true }
             }
+            val status = NightDim.statusText(rule, java.time.LocalDateTime.now())
+            if (status != null) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
             if (rule.fromMin == rule.toMin) {
                 NoticeCard("Začiatok a koniec sú rovnaké – pravidlo sa nikdy nespustí.", NoticeKind.Warning)
             } else if (rule.fromMin > rule.toMin) {

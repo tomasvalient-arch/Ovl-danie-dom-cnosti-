@@ -222,6 +222,11 @@ fun main() {
     check("čas", NightDim.clock(1380) == "23:00" && NightDim.clock(5) == "0:05" && NightDim.windowText(r1) == "23:00 – 6:00")
     check("popis pravidla: pôvodný jas", NightDim.summary(r1) == "23:00 – 6:00 · 10 % · potom pôvodný jas")
     check("popis pravidla: zadaný jas", NightDim.summary(r1.copy(dayPercent = 70)) == "23:00 – 6:00 · 10 % · potom 70 %")
+    check("stav pravidla: cez deň", NightDim.statusText(r1, at(12, 0)) == "Najbližšie sa jas zníži dnes o 23:00.")
+    check("stav pravidla: v okne", NightDim.statusText(r1, at(23, 30)) == "Okno práve beží – svetlá sa vrátia o 6:00." && NightDim.statusText(r1, at(2, 0, 8)) == "Okno práve beží – svetlá sa vrátia o 6:00.")
+    check("stav pravidla: ráno po okne", NightDim.statusText(r1, at(6, 30)) == "Najbližšie sa jas zníži dnes o 23:00.")
+    check("stav pravidla: okno v rámci dňa po jeho začiatku = zajtra", NightDim.statusText(r1.copy(fromMin = 480, toMin = 540), at(12, 0)) == "Najbližšie sa jas zníži zajtra o 8:00.")
+    check("stav pravidla: vypnuté, bez svetiel alebo prázdne okno = nič", NightDim.statusText(r1.copy(enabled = false), at(12, 0)) == null && NightDim.statusText(r1.copy(targets = emptyList()), at(12, 0)) == null && NightDim.statusText(r1.copy(toMin = r1.fromMin), at(12, 0)) == null)
     check("počet svetiel", NightDim.lightsText(0) == "bez svetiel" && NightDim.lightsText(1) == "1 svetlo" && NightDim.lightsText(3) == "3 svetlá" && NightDim.lightsText(5) == "5 svetiel")
 
     println("NightDimTest: všetko OK")
