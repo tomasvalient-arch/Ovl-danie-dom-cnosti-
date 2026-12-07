@@ -44,6 +44,12 @@ public final class FakeGateway implements Closeable {
     final AtomicInteger refused = new AtomicInteger();
     /** Na dotaz najprv pošle hlásenie iného podzariadenia. */
     volatile boolean noiseBeforeReply = true;
+    /** true = pred odpoveďou na dotaz pošle hlásenie toho istého podzariadenia s jedinou hodnotou (čiastočný stav). */
+    volatile boolean partialBeforeReply = false;
+    /** true = na dotaz odpovie hlásením (cmd 8) namiesto odpovede na dotaz (niektoré brány). */
+    volatile boolean replyAsStatus = false;
+    /** Oneskorenie odpovede na dotaz v ms (hlásenie, ak je zapnuté, príde pred ním). */
+    volatile long queryReplyDelayMs = 0;
     /** Návratový kód potvrdenia príkazu: 0 = prijatý, iný = brána príkaz odmietne a stav nezmení. */
     volatile int controlRetcode = 0;
     /** Telo odmietnutia (pri nenulovom {@link #controlRetcode}); prázdne = potvrdenie bez textu. */
@@ -308,7 +314,16 @@ public final class FakeGateway implements Closeable {
                         }
                     }
                 }
-                send(seq, cmd, status(cid, dpsText(m)).getBytes(StandardCharsets.UTF_8), false);
+                if (partialBeforeReply && !m.isEmpty()) {
+                    Map.Entry<String, String> first = new java.util.TreeMap<>(m).firstEntry();
+                    Map<String, String> one = new java.util.TreeMap<>();
+                    one.put(first.getKey(), first.getValue());
+                    send(0, 0x08, status(cid, dpsText(one)).getBytes(StandardCharsets.UTF_8), false);
+                }
+                if (queryReplyDelayMs > 0) {
+                    Thread.sleep(queryReplyDelayMs);
+                }
+                send(seq, replyAsStatus ? 0x08 : cmd, status(cid, dpsText(m)).getBytes(StandardCharsets.UTF_8), false);
             } else if (cmd == 0x07 || cmd == 0x0D) {
                 if (v33 != (cmd == 0x07)) errors.add("zlý príkaz nastavenia " + cmd + " pre " + ver);
                 if (!v33 && !(json.contains("\"protocol\":5") && json.contains("\"data\":{\"cid\":\"" + cid + "\",\"ctype\":0,\"dps\":")))

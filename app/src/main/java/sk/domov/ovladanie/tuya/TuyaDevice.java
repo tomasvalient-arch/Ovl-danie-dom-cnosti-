@@ -43,6 +43,8 @@ public final class TuyaDevice {
 
     private static final int CONNECT_TIMEOUT_MS = 3000;
     private static final int READ_TIMEOUT_MS = 4000;
+    /** Ako dlho po hlásení podzariadenia čakať na skutočnú odpoveď na dotaz, kým sa hlásenie použije ako stav. */
+    static final int REPORT_GRACE_MS = 1200;
 
     private static final int PREFIX_55AA = 0x000055AA;
     private static final int SUFFIX_55AA = 0x0000AA55;
@@ -115,12 +117,16 @@ public final class TuyaDevice {
         this.socketFactory = socketFactory != null ? socketFactory : SocketFactory.getDefault();
     }
 
-    /** Vráti JSON so stavom (napr. {"dps":{"1":true}} alebo {"data":{"dps":{...}}}). */
+    /**
+     * Vráti JSON so stavom (napr. {"dps":{"1":true}} alebo {"data":{"dps":{...}}}). Pri podzariadení za bránou sa berie
+     * skutočná odpoveď na dotaz; hlásenie toho istého podzariadenia, ktoré ju predbehne, nesie často len zmenenú hodnotu,
+     * takže nie je úplný stav (použije sa, až keď odpoveď neprišla do {@link #REPORT_GRACE_MS}).
+     */
     public String query() throws IOException {
         try (Session s = new Session()) {
             String json = queryJson(proto, devId, cid, now());
             s.send(proto >= 34 ? CMD_QUERY_NEW : CMD_QUERY, json.getBytes(StandardCharsets.UTF_8), false);
-            Frame f = s.await(CMD_QUERY, CMD_QUERY_NEW, CMD_STATUS);
+            Frame f = cid.isEmpty() ? s.await(CMD_QUERY, CMD_QUERY_NEW, CMD_STATUS) : s.awaitQueryReply();
             return text(f);
         }
     }
@@ -893,6 +899,47 @@ public final class TuyaDevice {
                         return f;
                     }
                 }
+            }
+            throw new IOException("Zariadenie neodpovedalo na príkaz");
+        }
+
+        /**
+         * Odpoveď brány na dotaz o stave podzariadenia. Brána medzi odpoveďami posiela aj hlásenia (cmd 8); hlásenie
+         * si zapamätáme a skutočná odpoveď na dotaz (cmd 0x0A / 0x10) má prednosť. Ak odpoveď do
+         * {@link #REPORT_GRACE_MS} neprišla (brány, ktoré na dotaz odpovedajú hlásením), vráti sa posledné hlásenie.
+         */
+        Frame awaitQueryReply() throws IOException {
+            Frame report = null;
+            long reportAt = 0;
+            for (int i = 0; i < 24; i++) {
+                Frame f;
+                if (report == null) {
+                    f = readFrame(key, false);
+                } else {
+                    long left = REPORT_GRACE_MS - (System.currentTimeMillis() - reportAt);
+                    f = left > 0 ? poll((int) left) : null;
+                    if (f == null) {
+                        return report;
+                    }
+                }
+                if (f.retcode != 0) {
+                    throw new DeviceException(f.retcode);
+                }
+                if (forOtherCid(text(f))) {
+                    continue;
+                }
+                if (f.cmd == CMD_QUERY || f.cmd == CMD_QUERY_NEW) {
+                    return f;
+                }
+                if (f.cmd == CMD_STATUS) {
+                    if (report == null) {
+                        reportAt = System.currentTimeMillis();
+                    }
+                    report = f;
+                }
+            }
+            if (report != null) {
+                return report;
             }
             throw new IOException("Zariadenie neodpovedalo na príkaz");
         }

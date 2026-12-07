@@ -237,6 +237,57 @@ public class GatewayVersionsTest {
         gw.reportControl = true;
     }
 
+
+    static boolean hasAll(String text, String[] keys) {
+        for (String k : keys) {
+            if (!text.contains("\"" + k + "\"")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Čítanie stavu podzariadenia cez krátke spojenie: hlásenie s jednou hodnotou, ktoré predbehne odpoveď,
+     * nesmie byť výsledkom; brány, ktoré na dotaz odpovedajú hlásením, sa obslúžia po krátkom čakaní.
+     */
+    static void queryReplyTests(String v, FakeGateway gw) throws Exception {
+        TuyaDevice sw = dev(gw, "sw03");
+        String[] keys = gw.state.get("sw03").keySet().toArray(new String[0]);
+        check(v + "dotaz: spínač má viac hodnôt (test dáva zmysel)", keys.length >= 2, String.valueOf(keys.length));
+        try {
+            gw.partialBeforeReply = true;
+            long t0 = System.currentTimeMillis();
+            String q1 = sw.query();
+            long d1 = System.currentTimeMillis() - t0;
+            check(v + "dotaz: čiastočné hlásenie nepredbehne skutočnú odpoveď", hasAll(q1, keys) && d1 < 1000, q1 + " za " + d1 + " ms");
+
+            gw.queryReplyDelayMs = 500; // odpoveď príde až po hlásení, ale v čase čakania
+            t0 = System.currentTimeMillis();
+            String q2 = sw.query();
+            long d2 = System.currentTimeMillis() - t0;
+            check(v + "dotaz: pomalšia odpoveď po hlásení sa počká", hasAll(q2, keys) && d2 >= 450 && d2 < TuyaDevice.REPORT_GRACE_MS + 1500, q2 + " za " + d2 + " ms");
+            gw.queryReplyDelayMs = 0;
+
+            gw.partialBeforeReply = false;
+            gw.replyAsStatus = true; // brána odpovedá hlásením (cmd 8), nie odpoveďou na dotaz
+            t0 = System.currentTimeMillis();
+            String q3 = sw.query();
+            long d3 = System.currentTimeMillis() - t0;
+            check(v + "dotaz: brána odpovedajúca hlásením sa obslúži po krátkom čakaní", hasAll(q3, keys) && d3 >= TuyaDevice.REPORT_GRACE_MS - 100 && d3 < 3500, q3 + " za " + d3 + " ms");
+
+            gw.partialBeforeReply = true; // čiastočné hlásenie a potom úplné hlásenie: berie sa posledné
+            String q4 = sw.query();
+            check(v + "dotaz: pri odpovedi hlásením vyhrá posledné (úplné) hlásenie", hasAll(q4, keys), q4);
+        } finally {
+            gw.partialBeforeReply = false;
+            gw.replyAsStatus = false;
+            gw.queryReplyDelayMs = 0;
+        }
+        String q5 = sw.query();
+        check(v + "dotaz: po vypnutí volieb sa čítanie správa ako predtým", hasAll(q5, keys), q5);
+    }
+
     static boolean rejectsBadCid(TuyaDevice.Link link) throws Exception {
         try {
             link.setAwait("a\"b", "{\"1\":true}", 500);
@@ -343,6 +394,7 @@ public class GatewayVersionsTest {
 
                 linkTests(v, gw);
                 ackTests(v, gw);
+                queryReplyTests(v, gw);
                 check(v + "brána nehlási chyby tvaru požiadaviek", gw.errors.isEmpty(), gw.errors.toString());
             }
         }
