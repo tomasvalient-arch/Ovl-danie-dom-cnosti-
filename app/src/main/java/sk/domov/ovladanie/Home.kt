@@ -127,6 +127,8 @@ internal fun HomeMain(
     val context = LocalContext.current
     val known by vm.known.collectAsState()
     val demo by vm.demo.collectAsState()
+    val userScenes by vm.scenes.collectAsState()
+    val sceneRunning by vm.sceneRunning.collectAsState()
     val message by vm.message.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(message) {
@@ -336,6 +338,14 @@ internal fun HomeMain(
             if (layout.shop) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "shop") {
                     ShoppingRow(items = shopItems, onMine = { onPage("shopping-mine") }, onShared = { onPage("shopping-shared") })
+                }
+            }
+
+            // vlastné scény (1.70.0): riadok sa ukáže, keď je aspoň jedna scéna so zariadením
+            val runnableScenes = userScenes.filter { it.items.isNotEmpty() }
+            if (runnableScenes.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "scenes") {
+                    ScenesRow(scenes = runnableScenes, running = sceneRunning, onRun = { vm.runScene(it) }, onManage = { onPage("scenes") })
                 }
             }
 

@@ -9,6 +9,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +35,16 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     private val _known = MutableStateFlow(_devices.value.associate { it.id to (StateCache.load(app, it.id) ?: emptyMap()) })
     val known: StateFlow<Map<String, Map<String, Any>>> = _known
 
+    private val sceneStore = SceneStore(app)
+    private val _scenes = MutableStateFlow(sceneStore.scenes())
+
+    /** Vlastné scény (od 1.70.0). */
+    val scenes: StateFlow<List<UserScene>> = _scenes
+
+    /** ID scény, ktorá práve beží (null = žiadna); podľa toho sa na Domove ukáže priebeh. */
+    private val _sceneRunning = MutableStateFlow<String?>(null)
+    val sceneRunning: StateFlow<String?> = _sceneRunning
+
     /** Krátka informácia o výsledku (Všetko vypnúť, Noc, Príchod) – zobrazí sa dole ako snackbar. */
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
@@ -49,6 +62,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun saveDevices(list: List<Device>) {
         if (_demo.value) return
+        relinkScenes(list)
         if (!saver.save(list)) {
             _notice.value = if (store.isBroken) "Zoznam zariadení je poškodený a zmeny sa neukladajú – vyrieš to v Nastaveniach › Pozor – zoznam zariadení."
             else "Zariadenia sa nepodarilo uložiť."
@@ -99,6 +113,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     init {
         if (store.isBroken) _notice.value = "Zoznam zariadení sa nepodarilo načítať – pozri Nastavenia › Pozor – zoznam zariadení."
+        relinkScenes(_devices.value)
     }
 
     fun dismissNotice() {
@@ -307,7 +322,6 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         saveDevices(list)
     }
 
-    private val sceneStore = SceneStore(app)
     private val _night = MutableStateFlow(sceneStore.night())
     val night: StateFlow<NightScene> = _night
 
@@ -325,6 +339,119 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         runPlan("Všetko vypnúť") { devices, values, fresh -> Scenes.allOffSteps(PresenceStore.config(app), devices, values, fresh) }
+    }
+
+    // ------------------------------------------------------------ vlastné scény (od 1.70.0)
+
+    /** Ak sa zariadenie v appke pridalo znova (nové ID), scény sa napoja na nové ID podľa Device ID z Tuya. */
+    private fun relinkScenes(devices: List<Device>) {
+        if (devices.isEmpty()) return
+        val fixed = UserScenes.relink(_scenes.value, devices)
+        if (fixed !== _scenes.value) setScenes(fixed)
+    }
+
+    private fun setScenes(list: List<UserScene>) {
+        _scenes.value = list
+        if (!_demo.value) sceneStore.saveScenes(list)
+    }
+
+    /** Uloží novú alebo upravenú scénu (podľa ID). Názov sa očistí; prázdny dostane predvolený. */
+    fun saveScene(scene: UserScene) {
+        val others = _scenes.value.filterNot { it.id == scene.id }
+        val name = UserScenes.cleanName(scene.name).ifBlank { UserScenes.defaultName(others) }
+        if (_scenes.value.none { it.id == scene.id } && _scenes.value.size >= UserScenes.MAX_SCENES) {
+            _message.value = "Scén je už veľa (najviac ${UserScenes.MAX_SCENES}) – niektorú najprv zmaž."
+            return
+        }
+        setScenes(UserScenes.upsert(_scenes.value, scene.copy(name = name)))
+    }
+
+    fun deleteScene(id: String) = setScenes(_scenes.value.filterNot { it.id == id })
+
+    fun moveScene(id: String, delta: Int) = setScenes(UserScenes.move(_scenes.value, id, delta))
+
+    /**
+     * Spustí vlastnú scénu (len na domácej WiFi). Položky jedného zariadenia idú jedným príkazom; zariadenia na rôznych
+     * miestach idú naraz, podzariadenia jednej Zigbee brány po jednom (brána zvláda málo spojení). Zlyhané zariadenia
+     * sa skúsia ešte raz. Čo sa nedá poslať (zariadenie chýba, nepozná sa stav, nepodporovaný druh), sa vypíše.
+     */
+    fun runScene(id: String) {
+        val scene = _scenes.value.firstOrNull { it.id == id } ?: return
+        val running = _sceneRunning.value
+        if (running != null) {
+            val name = _scenes.value.firstOrNull { it.id == running }?.name
+            _message.value = "Scéna ${name ?: ""} ešte beží – počkaj chvíľu.".replace("  ", " ")
+            return
+        }
+        val network = if (_demo.value) null else _wifi.value
+        if (network == null && !_demo.value) {
+            _message.value = "Scéna ${scene.name} – nie si na WiFi, ovládanie funguje len v domácej sieti."
+            return
+        }
+        _sceneRunning.value = scene.id
+        viewModelScope.launch(safe) {
+            try {
+                val devices = _devices.value
+                val values = HashMap<String, Map<String, Any>>()
+                val used = scene.items.mapNotNull { UserScenes.deviceOf(it, devices) }.distinctBy { it.id }
+                // zariadenia, ktorých stav appka nepozná (nikdy neodpovedali), sa najprv opýtame
+                if (network != null) {
+                    val unknown = used.filter { valuesOf(it).isEmpty() }
+                    if (unknown.isNotEmpty()) {
+                        coroutineScope {
+                            unknown.map { d ->
+                                async(Dispatchers.IO) { d to runCatching { DeviceClient.readState(network, d) }.getOrNull() }
+                            }.awaitAll()
+                        }.forEach { (d, read) -> if (read != null) values[d.id] = read }
+                    }
+                }
+                val plan = UserScenes.plan(scene, devices) { values[it.id] ?: valuesOf(it) }
+                val skipped = plan.skips.map { "${it.label} (${it.reason})" }
+                if (plan.sends.isEmpty()) {
+                    _message.value = UserScenes.resultText(scene.name, emptyList(), emptyList(), skipped)
+                    return@launch
+                }
+                val base = { d: Device -> values[d.id] ?: valuesOf(d) }
+                val failedAt = HashMap<String, Throwable>()
+                val okIds = LinkedHashSet<String>()
+                if (network == null) {
+                    // ukážkový režim: nič sa neposiela, len sa prepíše stav
+                    plan.sends.forEach { s -> setState(s.device.id, DeviceState.Online(base(s.device) + s.cmd)); okIds += s.device.id }
+                } else {
+                    suspend fun pass(sends: List<PlanSend>) {
+                        val results = coroutineScope {
+                            UserScenes.lanes(sends).map { lane ->
+                                async(Dispatchers.IO) {
+                                    lane.map { s -> s to runCatching { DeviceClient.setValues(network, s.device, s.cmd, "scéna ${scene.name}") } }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                        for ((s, r) in results) {
+                            if (r.isSuccess) { okIds += s.device.id; failedAt.remove(s.device.id); apply(s.device, Result.success(base(s.device) + s.cmd)) }
+                            else failedAt[s.device.id] = r.exceptionOrNull() ?: Exception()
+                        }
+                    }
+                    pass(plan.sends)
+                    if (failedAt.isNotEmpty()) {
+                        delay(700)
+                        pass(plan.sends.filter { it.device.id in failedAt })
+                    }
+                }
+                val ok = plan.sends.filter { it.device.id in okIds }.map { it.device.name }
+                val failed = plan.sends.filter { it.device.id !in okIds }.map { s ->
+                    "${s.device.name} (${DeviceClient.shortError(failedAt[s.device.id] ?: Exception()).lowercase()})"
+                }
+                val msg = UserScenes.resultText(scene.name, ok, failed, skipped)
+                if (!_demo.value) PresenceStore.log(app, msg)
+                _message.value = msg
+                if (network != null) {
+                    delay(800)
+                    plan.sends.filter { it.device.id in okIds }.forEach { refresh(it.device, quiet = true) }
+                }
+            } finally {
+                _sceneRunning.value = null
+            }
+        }
     }
 
     /** Scéna Noc (len na WiFi): stlmí vybrané svetlá na teplú bielu a ostatné vypne. */

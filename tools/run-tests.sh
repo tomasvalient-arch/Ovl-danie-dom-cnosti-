@@ -18,7 +18,7 @@ javac -d "$OUT/disc" $S/tuya/TuyaDiscovery.java tools/DiscoveryTest.java && java
 kotlinc $S/Light.kt tools/LightTest.kt -include-runtime -d "$OUT/light.jar" 2>/dev/null && java -jar "$OUT/light.jar"
 kotlinc $S/Fryer.kt tools/FryerTest.kt -include-runtime -d "$OUT/fryer.jar" 2>/dev/null && java -jar "$OUT/fryer.jar"
 javac -d "$OUT/stubs" tools/stubs/android/content/*.java
-PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Scenes.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/WeatherAuto.kt $S/HomeCard.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt $S/Vault.kt $S/CloudState.kt $S/HousePresence.kt"
+PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Scenes.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/WeatherAuto.kt $S/HomeCard.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt $S/Vault.kt $S/CloudState.kt $S/HousePresence.kt $S/UserScenes.kt"
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/SchemaTest.kt -include-runtime -d "$OUT/schema.jar" 2>/dev/null
 java -cp "$OUT/schema.jar:$OUT/stubs:$JSON" SchemaTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/CloudTest.kt -include-runtime -d "$OUT/cloud.jar" 2>/dev/null
@@ -122,3 +122,6 @@ java -cp "$OUT/mealauto.jar:$JSON" MealAutoTestKt
 # import receptu z vloženého textu (reálne tvary riadkov, 2. pád → 1. pád, nerozpoznané riadky)
 kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/HouseSync.kt $S/Meals.kt $S/RecipeImport.kt $S/Http.kt tools/RecipeImportTest.kt -include-runtime -d "$OUT/recipeimport.jar" 2>/dev/null
 java -cp "$OUT/recipeimport.jar:$JSON" RecipeImportTestKt
+# vlastné scény (1.70.0): čo sa dá do scény, príkazy pre svetlá / zásuvky / vypínače, plán, dráhy brány, texty, uloženie
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/UserScenesTest.kt -include-runtime -d "$OUT/userscenes.jar" 2>/dev/null
+java -cp "$OUT/userscenes.jar:$OUT/stubs:$JSON" UserScenesTestKt

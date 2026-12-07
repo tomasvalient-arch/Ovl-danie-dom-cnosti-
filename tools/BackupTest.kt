@@ -61,7 +61,14 @@ fun phone(): MemSink = MemSink().apply {
         )).toString(),
         "devices_backup" to "nezálohuje sa",
     )
-    files["domov_scenes"] = hashMapOf("night" to JSONObject().put("offIds", JSONArray(listOf("b", "c"))).put("dimIds", JSONArray(listOf("a"))).put("dimPercent", 7).toString())
+    files["domov_scenes"] = hashMapOf(
+        "night" to JSONObject().put("offIds", JSONArray(listOf("b", "c"))).put("dimIds", JSONArray(listOf("a"))).put("dimPercent", 7).toString(),
+        // vlastné scény (1.70.0): jedna scéna so svetlom a ohrievačovou zásuvkou
+        "list" to JSONArray(listOf(JSONObject().put("id", "sc1").put("name", "Film").put("items", JSONArray(listOf(
+            JSONObject().put("dev", "a").put("tuya", "deva").put("part", "").put("on", true).put("pct", 20),
+            JSONObject().put("dev", "c").put("tuya", "devc").put("part", "").put("on", false),
+        ))))).toString(),
+    )
     files["domov_presence"] = hashMapOf(
         "config" to JSONObject().put("enabled", true).put("home", JSONObject().put("gateway", "192.168.1.1").put("subnet", "192.168.1.0/24"))
             .put("arrive", JSONArray(listOf("a"))).put("depart", JSONArray(listOf("a", "c"))).put("delay", 5).put("onlyDark", true).put("darkMode", "SUN").toString(),
@@ -108,6 +115,11 @@ fun main() {
     check("zhrnutie: 3 zariadenia, 3 skupiny, príchod 1, odchod 2", s.devices == 3 && s.groups == 3 && s.arrive == 1 && s.depart == 2 && s.presenceOn)
     check("zhrnutie: text", s.lines().first() == "3 zariadenia, 3 skupiny" && s.lines().any { it == "Domácnosť: kľúč domácnosti, 1 ďalší telefón" } &&
         s.lines().last() == "Prihlasovacie údaje: nie sú v zálohe")
+
+    check("zhrnutie: vlastné scény (1.70.0)", s.scenes == 1 && s.lines().contains("Vlastné scény: 1"))
+    check("poškodený zoznam scén sa pri otvorení odmietne", fails<BackupException> {
+        Backup.validate(opened.copy(prefs = opened.prefs + ("domov_scenes" to mapOf("list" to "nie je json"))))
+    } != null)
 
     // ---- s prihlasovacími údajmi
     val withSecrets = BackupPayload.open(BackupPayload.seal(BackupApplier(File(tmp, "s2"), phone(), TestSealer).snapshot(true, "1.11", 17), pw), pw)
@@ -196,6 +208,17 @@ fun main() {
         m1.files["domov_household"]!!["id"] == "phone-NEW" && m1.files["domov_household"]!!["key"] == "HHKEY-NEW" && m1.files["domov_household"]!!["name"] == "Tomáš")
     check("zlúčenie: nastavenia fritézy pre pridanú fritézu", m1.files["domov_fryer"]!!["set_b"] != null)
     check("zlúčenie: Noc chýbala -> zo zálohy, ID ohrievača preložené", JSONObject(m1.files["domov_scenes"]!!["night"] as String).getJSONArray("offIds").toString() == "[\"b\",\"x9\"]")
+    val mergedScenes = JSONArray(m1.files["domov_scenes"]!!["list"] as String)
+    check("zlúčenie: vlastná scéna zo zálohy pridaná, zariadenie ohrievača preložené na ID v telefóne",
+        mergedScenes.length() == 1 && mergedScenes.getJSONObject(0).getString("name") == "Film" &&
+            mergedScenes.getJSONObject(0).getJSONArray("items").let { it.getJSONObject(0).getString("dev") == "a" && it.getJSONObject(1).getString("dev") == "x9" })
+    val m4 = MemSink().apply {
+        files.putAll(cur.files.mapValues { HashMap(it.value) })
+        files["domov_scenes"] = hashMapOf("list" to JSONArray(listOf(JSONObject().put("id", "moja").put("name", "Moja").put("items", JSONArray()), JSONObject().put("id", "sc1").put("name", "Film upravený").put("items", JSONArray()))).toString())
+    }
+    BackupApplier(File(tmp, "m4"), m4, TestSealer).restore(withSecrets, RestoreMode.MERGE)
+    val m4list = JSONArray(m4.files["domov_scenes"]!!["list"] as String)
+    check("zlúčenie: scény v telefóne ostanú, rovnaké ID sa neprepíše ani nezdvojí", m4list.length() == 2 && m4list.getJSONObject(0).getString("name") == "Moja" && m4list.getJSONObject(1).getString("name") == "Film upravený")
     check("zlúčenie: vlastný Tuya cloud ostane, Honeywell doplnený", m1.cloud?.optString("id") == "moje" && m1.evo?.optString("email") == "t@example.sk")
     val m2 = MemSink().apply { files.putAll(cur.files.mapValues { HashMap(it.value) }) }
     BackupApplier(File(tmp, "m2"), m2, TestSealer).restore(withSecrets, RestoreMode.MERGE, mapOf("a" to true))
