@@ -564,5 +564,3 @@ internal fun ScenesRow(scenes: List<UserScene>, running: String?, onRun: (String
         }
     }
 }
-
-private fun Modifier.height(44.dp): Modifier = this.then(Modifier.height(44.dp))
