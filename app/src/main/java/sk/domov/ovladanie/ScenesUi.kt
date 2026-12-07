@@ -52,7 +52,7 @@ import kotlin.math.roundToInt
 
 /** Dole zobrazí správy z ViewModelu (výsledok spustenia scény) – na týchto stránkach nie je Domov, ktorý by ich ukázal. */
 @Composable
-private fun SceneMessages(vm: HomeViewModel, content: @Composable () -> Unit) {
+internal fun SceneMessages(vm: HomeViewModel, content: @Composable () -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val message by vm.message.collectAsState()
     LaunchedEffect(message) {

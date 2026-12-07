@@ -913,6 +913,10 @@ class PresenceService : Service() {
             }
             null -> {}
         }
+        // nočný jas: po príchode domov sa dobehne zmena jasu a svetlá, ktoré automatika príchodu zapla naplno, sa v noci stlmia
+        if (e is PresenceEvent.HomeSeen && before.state != PresenceState.HOME && now.state == PresenceState.HOME) {
+            runCatching { if (action == PresenceAction.ARRIVE) NightDimAlarm.afterArrival(ctx) else NightDimAlarm.check(ctx) }
+        }
         updateNotification()
     }
 
@@ -1290,6 +1294,9 @@ class PresenceReceiver : BroadcastReceiver() {
                 runCatching { HouseSyncEngine.startListening(context) }
                 EventReminders.check(context)
                 runCatching { MealPromptAlarm.schedule(context) }
+                // nočný jas: budík sa nastaví hneď, zmena jasu, ktorá sa počas vypnutia nestihla, sa dobehne na pozadí
+                runCatching { NightDimAlarm.schedule(context) }
+                runCatching { NightDimAlarm.check(context) }
                 // ranný prehľad: nastaviť budík a poslať, ak telefón bol ráno vypnutý (len keď je zapnutý)
                 val pending = goAsync()
                 MorningBriefAlarm.check(context) { Bg.afterWidgets { pending.finish() } }

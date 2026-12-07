@@ -2,7 +2,7 @@ package sk.domov.ovladanie
 
 import android.content.Context
 
-/** Uložené scény: Noc a vlastné scény (od 1.70.0, kľúč "list"). */
+/** Uložené scény: Noc a vlastné scény (od 1.70.0, kľúč "list") a pravidlá nočného jasu (od 1.71.0, kľúč "dim"). */
 class SceneStore(context: Context) {
     private val prefs = context.getSharedPreferences("domov_scenes", Context.MODE_PRIVATE)
 
@@ -16,6 +16,12 @@ class SceneStore(context: Context) {
 
     fun saveScenes(list: List<UserScene>) {
         prefs.edit().putString("list", UserScenes.toJson(list)).apply()
+    }
+
+    fun dimRules(): List<DimRule> = NightDim.fromJson(prefs.getString("dim", null))
+
+    fun saveDimRules(list: List<DimRule>) {
+        prefs.edit().putString("dim", NightDim.toJson(list)).apply()
     }
 }
 

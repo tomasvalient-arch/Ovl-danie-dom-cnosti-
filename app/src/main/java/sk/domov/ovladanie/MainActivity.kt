@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
         MorningBriefAlarm.check(this)
         // „Varili ste?“: obnoví večerný budík
         runCatching { MealPromptAlarm.schedule(this) }
+        // nočný jas: dobehne zmenu jasu, ktorú budík nestihol (telefón nebol doma), a obnoví budík
+        runCatching { NightDimAlarm.check(this) }
         runCatching { HouseSyncEngine.schedule(this) }
         runCatching { HouseSyncEngine.request(this) }
         runCatching { HouseSyncEngine.startListening(this) }
