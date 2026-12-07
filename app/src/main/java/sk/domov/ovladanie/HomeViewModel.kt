@@ -41,6 +41,16 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Vlastné scény (od 1.70.0). */
     val scenes: StateFlow<List<UserScene>> = _scenes
 
+    private val _dimRules = MutableStateFlow(sceneStore.dimRules())
+
+    /** Pravidlá nočného jasu (čas od – do, jas v noci, jas po skončení, svetlá). */
+    val dimRules: StateFlow<List<DimRule>> = _dimRules
+
+    private val _dimStates = MutableStateFlow(NightDimStore.states(app))
+
+    /** Čo je práve stlmené (kľúč pravidlo|svetlo) – pri pravidle sa ukáže „teraz stlmené“. */
+    val dimStates: StateFlow<Map<String, DimState>> = _dimStates
+
     /** ID scény, ktorá práve beží (null = žiadna); podľa toho sa na Domove ukáže priebeh. */
     private val _sceneRunning = MutableStateFlow<String?>(null)
     val sceneRunning: StateFlow<String?> = _sceneRunning
@@ -348,6 +358,11 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         if (devices.isEmpty()) return
         val fixed = UserScenes.relink(_scenes.value, devices)
         if (fixed !== _scenes.value) setScenes(fixed)
+        val dimFixed = NightDim.relink(_dimRules.value, devices)
+        if (dimFixed !== _dimRules.value) {
+            _dimRules.value = dimFixed
+            if (!_demo.value) sceneStore.saveDimRules(dimFixed)
+        }
     }
 
     private fun setScenes(list: List<UserScene>) {
@@ -367,6 +382,42 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteScene(id: String) = setScenes(_scenes.value.filterNot { it.id == id })
+
+    // ------------------------------------------------------------ nočný jas (od 1.71.0)
+
+    fun refreshDimStates() {
+        _dimStates.value = NightDimStore.states(app)
+    }
+
+    private fun setDimRules(list: List<DimRule>) {
+        _dimRules.value = list
+        if (_demo.value) return
+        sceneStore.saveDimRules(list)
+        // pravidlo platí hneď: ak je teraz noc, svetlá sa stlmia; vypnuté alebo zmazané pravidlo vráti pôvodný jas
+        NightDimAlarm.check(app) { run ->
+            _dimStates.value = NightDimStore.states(app)
+            nightDimMessage(run)?.let { _message.value = it }
+        }
+    }
+
+    private fun nightDimMessage(run: NightDimRun?): String? = when {
+        run == null -> null
+        run.noWifi -> "Nočný jas uložený – jas svetiel sa zmení, keď budeš doma na WiFi."
+        run.failed > 0 -> "Nočný jas: niektoré svetlá sa nepodarilo upraviť, skúsim to znova."
+        run.done > 0 -> "Nočný jas: jas svetiel je upravený."
+        else -> null
+    }
+
+    /** Uloží nové alebo upravené pravidlo nočného jasu (podľa ID). */
+    fun saveDimRule(rule: DimRule) {
+        if (_dimRules.value.none { it.id == rule.id } && _dimRules.value.size >= NightDim.MAX_RULES) {
+            _message.value = "Pravidiel je už veľa (najviac ${NightDim.MAX_RULES}) – niektoré najprv zmaž."
+            return
+        }
+        setDimRules(NightDim.upsert(_dimRules.value, rule))
+    }
+
+    fun deleteDimRule(id: String) = setDimRules(_dimRules.value.filterNot { it.id == id })
 
     fun moveScene(id: String, delta: Int) = setScenes(UserScenes.move(_scenes.value, id, delta))
 

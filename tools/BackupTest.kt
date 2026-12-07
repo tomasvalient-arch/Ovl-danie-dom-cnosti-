@@ -68,6 +68,11 @@ fun phone(): MemSink = MemSink().apply {
             JSONObject().put("dev", "a").put("tuya", "deva").put("part", "").put("on", true).put("pct", 20),
             JSONObject().put("dev", "c").put("tuya", "devc").put("part", "").put("on", false),
         ))))).toString(),
+        // nočný jas (1.71.0): jedno pravidlo s dvoma svetlami
+        "dim" to JSONArray(listOf(JSONObject().put("id", "d1").put("from", 1380).put("to", 360).put("pct", 10).put("on", true).put("targets", JSONArray(listOf(
+            JSONObject().put("dev", "a").put("tuya", "deva").put("part", ""),
+            JSONObject().put("dev", "c").put("tuya", "devc").put("part", ""),
+        ))))).toString(),
     )
     files["domov_presence"] = hashMapOf(
         "config" to JSONObject().put("enabled", true).put("home", JSONObject().put("gateway", "192.168.1.1").put("subnet", "192.168.1.0/24"))
@@ -117,6 +122,10 @@ fun main() {
         s.lines().last() == "Prihlasovacie údaje: nie sú v zálohe")
 
     check("zhrnutie: vlastné scény (1.70.0)", s.scenes == 1 && s.lines().contains("Vlastné scény: 1"))
+    check("zhrnutie: nočný jas (1.71.0)", s.dimRules == 1 && s.lines().contains("Nočný jas: 1 pravidlo"))
+    check("poškodený zoznam pravidiel nočného jasu sa pri otvorení odmietne", fails<BackupException> {
+        Backup.validate(opened.copy(prefs = opened.prefs + ("domov_scenes" to mapOf("dim" to "nie je json"))))
+    } != null)
     check("poškodený zoznam scén sa pri otvorení odmietne", fails<BackupException> {
         Backup.validate(opened.copy(prefs = opened.prefs + ("domov_scenes" to mapOf("list" to "nie je json"))))
     } != null)
@@ -212,6 +221,10 @@ fun main() {
     check("zlúčenie: vlastná scéna zo zálohy pridaná, zariadenie ohrievača preložené na ID v telefóne",
         mergedScenes.length() == 1 && mergedScenes.getJSONObject(0).getString("name") == "Film" &&
             mergedScenes.getJSONObject(0).getJSONArray("items").let { it.getJSONObject(0).getString("dev") == "a" && it.getJSONObject(1).getString("dev") == "x9" })
+    val mergedDim = JSONArray(m1.files["domov_scenes"]!!["dim"] as String)
+    check("zlúčenie: pravidlo nočného jasu zo zálohy pridané, zariadenie ohrievača preložené na ID v telefóne",
+        mergedDim.length() == 1 && mergedDim.getJSONObject(0).getInt("pct") == 10 &&
+            mergedDim.getJSONObject(0).getJSONArray("targets").let { it.getJSONObject(0).getString("dev") == "a" && it.getJSONObject(1).getString("dev") == "x9" })
     val m4 = MemSink().apply {
         files.putAll(cur.files.mapValues { HashMap(it.value) })
         files["domov_scenes"] = hashMapOf("list" to JSONArray(listOf(JSONObject().put("id", "moja").put("name", "Moja").put("items", JSONArray()), JSONObject().put("id", "sc1").put("name", "Film upravený").put("items", JSONArray()))).toString())

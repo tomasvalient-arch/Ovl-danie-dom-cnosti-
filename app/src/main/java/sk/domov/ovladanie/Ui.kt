@@ -192,6 +192,7 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
             "join" -> JoinHouseholdScreen(vm = vm, onBack = { popPage() })
             "night" -> NightSceneScreen(vm = vm, onBack = { popPage() })
             "scenes" -> ScenesScreen(vm = vm, onBack = { popPage() }, onEdit = { pushPage("scene:$it") })
+            "nightdim" -> NightDimScreen(vm = vm, onBack = { popPage() }, onEdit = { pushPage("nightdim:$it") })
             "shopping" -> ShoppingScreen(onBack = { popPage() })
             "shopping-mine" -> ShoppingScreen(onBack = { popPage() }, initialView = ShopView.MINE)
             "shopping-shared" -> ShoppingScreen(onBack = { popPage() }, initialView = ShopView.SHARED)
@@ -264,6 +265,7 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
                         )
                     }
                     pages.last().startsWith("scene:") -> SceneEditScreen(vm = vm, sceneId = pages.last().removePrefix("scene:"), onBack = { popPage() })
+                    pages.last().startsWith("nightdim:") -> NightDimEditScreen(vm = vm, ruleId = pages.last().removePrefix("nightdim:"), onBack = { popPage() })
                     pages.last().startsWith("heat:") -> HeatScreen(vm = vm, zoneId = pages.last().removePrefix("heat:"), onBack = { popPage() }, onAccount = { pushPage("heat-login") })
                     else -> HelpScreen(onBack = { popPage() })
                 }

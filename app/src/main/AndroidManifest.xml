@@ -201,6 +201,16 @@
             </intent-filter>
         </receiver>
 
+        <!-- nočný jas: budík na začiatok a koniec okna a prepočet po zmene času -->
+        <receiver
+            android:name=".NightDimReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <!-- exportovaný len kvôli BOOT_COMPLETED / MY_PACKAGE_REPLACED; interné akcie idú cez PresenceAlarmReceiver -->
         <receiver
             android:name=".PresenceReceiver"

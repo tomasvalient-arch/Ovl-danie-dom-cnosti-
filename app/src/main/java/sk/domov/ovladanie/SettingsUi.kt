@@ -495,6 +495,7 @@ internal fun SettingsAutomationPage(vm: HomeViewModel, onBack: () -> Unit, onPag
     val known by vm.known.collectAsState()
     val demo by vm.demo.collectAsState()
     val userScenes by vm.scenes.collectAsState()
+    val dimRules by vm.dimRules.collectAsState()
     var extra by remember { mutableIntStateOf(0) }
     val tick = rememberPresenceTick() + extra
     val cfg = remember(tick) { PresenceStore.config(context) }
@@ -585,6 +586,12 @@ internal fun SettingsAutomationPage(vm: HomeViewModel, onBack: () -> Unit, onPag
             )
             SettingRow(Sym.bedtime, "Scéna Noc", caption = "Čo vypne a čo nechá zapnuté scéna Noc", onClick = { onPage("night") })
             SettingRow(Sym.tune, "Scény", caption = userScenes.size.let { n -> if (n == 0) "Vlastné scény: svetlá a zásuvky jedným ťuknutím" else "$n · ${userScenes.joinToString(", ") { it.name }.take(60)}" }, onClick = { onPage("scenes") })
+            SettingRow(
+                Sym.darkMode, "Nočný jas",
+                caption = if (dimRules.isEmpty()) "Svetlo v noci len na slabý jas (napr. od 23:00 do 6:00)"
+                else dimRules.joinToString(" · ") { NightDim.windowText(it) + " na " + it.percent + " %" + if (it.enabled) "" else " (vypnuté)" }.take(70),
+                onClick = { onPage("nightdim") },
+            )
         }
 
         SectionLabel("Pokročilé")
