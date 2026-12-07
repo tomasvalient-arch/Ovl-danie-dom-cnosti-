@@ -176,6 +176,7 @@ object MorningBriefAlarm {
                 }.getOrNull(),
                 shopMine = runCatching { ShoppingList.left(ShoppingStore.items(c), ShopListKind.MINE) }.getOrNull(),
                 shopShared = runCatching { ShoppingList.left(ShoppingStore.items(c), ShopListKind.SHARED) }.getOrNull(),
+                sensors = runCatching { sensorSummary(c) }.getOrNull(),
             ),
         )
     }
@@ -188,6 +189,7 @@ object MorningBriefAlarm {
         val today = LocalDate.now()
         val weather = work.async { runCatching { todayWeather(c, today) }.getOrNull() }
         val devices = work.async { runCatching { deviceStates(c) }.getOrNull() }
+        val sensors = work.async { runCatching { sensorStates(c, refresh = true) }.getOrNull() }
         val events = runCatching { EventsStore.visible(c) }.getOrDefault(emptyList())
         val deadline = System.currentTimeMillis() + COLLECT_MS
         fun left() = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
@@ -197,6 +199,7 @@ object MorningBriefAlarm {
             weather = w ?: runCatching { cachedWeather(c, today) }.getOrNull(),
             events = events,
             devices = awaitOrNull(devices, left()),
+            sensors = awaitOrNull(sensors, left()) ?: runCatching { sensorStates(c, refresh = false) }.getOrNull(),
             shopLeft = runCatching {
                     val all = ShoppingStore.items(c)
                     ShoppingList.left(all)
@@ -213,7 +216,8 @@ object MorningBriefAlarm {
 
     private fun weatherLocation(c: Context): WeatherLocation? {
         val (lat, lon) = runCatching { PresenceStore.config(c).let { it.lat to it.lon } }.getOrDefault(null to null)
-        return WeatherPolicy.location(WeatherStore.settings(c), lat, lon)
+        // 1.69.8: tá istá poloha ako na karte (automatická = posledná zistená v appke; na pozadí sa nezisťuje)
+        return WeatherPolicy.location(WeatherStore.effective(c), lat, lon)
     }
 
     /** Dnešok z čerstvej predpovede (open-meteo); úspešné stiahnutie uloží aj do pamäte počasia appky. */
@@ -238,6 +242,7 @@ object MorningBriefAlarm {
     /**
      * Čerstvý stav svetiel, zásuviek, klímy…: doma cez WiFi (lokálne), inak / čo neodpovie cez Tuya cloud (ak je
      * nastavený). Starý uložený stav sa nepoužíva – radšej zariadenie vynechať ako hlásiť nepravdu. null = nič na zistenie.
+     * Od 1.69.14 sa aj stav z cloudu uloží (StateCache, zdroj „z cloudu“), takže appka ukazuje to isté.
      */
     private suspend fun deviceStates(c: Context): BriefDevices? {
         val all = runCatching { DeviceStore(c).load() }.getOrDefault(emptyList())
@@ -262,8 +267,18 @@ object MorningBriefAlarm {
             val client = TuyaCloudClient(cloud)
             val job = work.async {
                 for (d in rest) {
-                    val v = runCatching { SafeOff.shadowValues(client.shadow(d.devId)) }.getOrNull() ?: continue
-                    if (v.isNotEmpty()) fresh[d.id] = v
+                    val started = System.currentTimeMillis()
+                    val props = runCatching { client.shadow(d.devId) }.getOrNull() ?: continue
+                    val v = SafeOff.shadowValues(props)
+                    if (v.isEmpty()) continue
+                    // 1.69.14: uložiť ako posledný známy stav („z cloudu“), aby appka mimo WiFi ukazovala to isté ako
+                    // prehľad. Novší miestny zápis sa neprepíše; prehľad potom hlási uložený (zlúčený) stav.
+                    val merged = runCatching {
+                        val meta = StateCache.meta(c, d.id)
+                        CloudState.merge(StateCache.load(c, d.id), meta?.time ?: 0L, StateCache.observed(meta), props, started)
+                            ?.also { StateCache.save(c, d.id, it, StateCache.SRC_CLOUD) }
+                    }.getOrNull()
+                    fresh[d.id] = merged ?: StateCache.load(c, d.id)?.takeIf { (StateCache.meta(c, d.id)?.time ?: 0L) > started } ?: v
                 }
             }
             withTimeoutOrNull(2_500) { job.await() }
@@ -280,6 +295,39 @@ object MorningBriefAlarm {
         return BriefDevices(on, targets.size, unknown)
     }
 
+    /** Senzory z posledného známeho stavu (bez siete) – ukážka v Nastaveniach a widget Dnes. */
+    fun sensorSummary(c: Context): BriefSensors? {
+        val now = System.currentTimeMillis()
+        val list = runCatching { DeviceStore(c).load() }.getOrDefault(emptyList()).filter { Sensors.isSensor(it) }
+        return MorningBrief.sensors(list.mapNotNull { d ->
+            val v = StateCache.load(c, d.id) ?: return@mapNotNull null
+            SensorSnapshot(d, v, StateCache.meta(c, d.id)?.let { now - it.time })
+        })
+    }
+
+    /**
+     * Senzory pre prehľad: doma najprv krátko opýta bránu (vráti poslednú hodnotu senzora, ktorú pozná), potom zhrnie
+     * posledný známy stav. Spiaci senzor, ktorý neodpovie, sa berie z uloženého stavu, ak nie je príliš starý.
+     */
+    private suspend fun sensorStates(c: Context, refresh: Boolean): BriefSensors? {
+        val list = runCatching { DeviceStore(c).load() }.getOrDefault(emptyList()).filter { Sensors.isSensor(it) }
+        if (list.isEmpty()) return null
+        val net = if (refresh) runCatching { wifiNetwork(c) }.getOrNull() else null
+        if (net != null) {
+            val job = work.async {
+                // po jednom: všetky idú cez tú istú bránu (DeviceClient ich aj tak radí za sebou)
+                for (d in list) {
+                    if (runCatching { Gateways.route(d).ip.isBlank() }.getOrDefault(true)) continue
+                    runCatching { DeviceClient.readState(net, d) }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { v ->
+                        StateCache.save(c, d.id, Gateways.mergePush(StateCache.load(c, d.id) ?: emptyMap(), v))
+                    }
+                }
+            }
+            withTimeoutOrNull(5_000) { job.await() }
+        }
+        return sensorSummary(c)
+    }
+
     // ------------------------------------------------------------------ notifikácia
 
     private fun notify(c: Context, t: BriefText): Boolean {
@@ -291,7 +339,7 @@ object MorningBriefAlarm {
             },
         )
         val open = PendingIntent.getActivity(
-            c, 7401, Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            c, 7401, Intent(c, MainActivity::class.java).setData(MainActivity.openUri("brief")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(c, CHANNEL)
@@ -322,7 +370,8 @@ class MorningBriefReceiver : BroadcastReceiver() {
                 runCatching { EventReminders.schedule(context) }
                 runCatching { DnesWidget.redrawAll(context) }
                 val pending = goAsync()
-                MorningBriefAlarm.check(context) { pending.finish() }
+                // prekreslenie widgetu beží na pozadí: uvoľniť až po ňom
+                MorningBriefAlarm.check(context) { Bg.afterWidgets { pending.finish() } }
             }
             else -> {
                 val pending = goAsync()

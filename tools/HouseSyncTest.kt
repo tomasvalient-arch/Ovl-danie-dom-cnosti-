@@ -166,6 +166,24 @@ fun main() {
     val smallPacks = HouseSync.pack("phoneA", HouseSync.TYPE_ITEMS, listOf(small))
     check("malý záznam sa nedelí", smallPacks.size == 1 && unpack(smallPacks).single().optString("k") == "shop")
 
+    // N1 (1.68.3): ticho po pripojení sa nekončí po prvej dávke
+    val t0 = 1_000_000_000L
+    check("ticho: bez zlúčenej dávky trvá", !HouseSync.quietEnds(true, false, 0L, t0))
+    check("ticho: ďalšie správy ešte prichádzajú", !HouseSync.quietEnds(true, true, t0, t0 + 10 * 60_000))
+    check("ticho: krátko po dávke ešte nie", !HouseSync.quietEnds(true, false, t0, t0 + 30_000))
+    check("ticho: po 2 min bez správ končí", HouseSync.quietEnds(true, false, t0, t0 + HouseSync.QUIET_SETTLE_MS))
+    check("mimo ticha nič", !HouseSync.quietEnds(false, false, t0, t0 + 3_600_000))
+
+    // D5 (1.68.3): limit v bajtoch – záznam s diakritikou pod 2 400 znakov, ale nad 2 400 B sa musí rozdeliť
+    val diac = HouseSync.record(HouseSync.KIND_RECIPE, "r-diac", 5L, "dev1", false,
+        JSONObject().put("st", "Ťažko žltá čučoriedková šťava ".repeat(70)))
+    val diacEnv = HouseSync.envelope("phoneA", HouseSync.TYPE_ITEMS, listOf(diac)).toString()
+    check("test: obálka má menej znakov než limit, ale viac bajtov", diacEnv.length <= HouseSync.MAX_PLAIN && diacEnv.toByteArray().size > HouseSync.MAX_PLAIN)
+    val diacPacks = HouseSync.pack("phoneA", HouseSync.TYPE_ITEMS, listOf(diac))
+    check("diakritika: každá obálka do MAX_PLAIN bajtov", diacPacks.all { it.toByteArray().size <= HouseSync.MAX_PLAIN })
+    check("diakritika: záznam sa zloží späť", HouseSync.reassemble(JSONObject(), unpack(diacPacks), 1000L).second.single().toString() == diac.toString())
+    val manySmall = (1..60).map { JSONObject().put("k", "shop").put("id", "s$it").put("u", 1L).put("d", "phoneA").put("n", "Čučoriedky šťavnaté žlté $it") }
+    check("dávkovanie: každá obálka do MAX_PLAIN bajtov", HouseSync.pack("phoneA", HouseSync.TYPE_ITEMS, manySmall).all { it.toByteArray().size <= HouseSync.MAX_PLAIN })
+
     println("HouseSyncTest OK")
 }
-

@@ -128,8 +128,8 @@ fun main() {
     check("poškodená história = prázdna", ShoppingHistory.fromJson("x").isEmpty() && ShoppingHistory.fromJson(null).isEmpty())
     check("naplnenie z terajšieho zoznamu", ShoppingHistory.seed(onListNow).map { it.name to it.count } == listOf("Šalát" to 1, "Chlieb" to 1))
 
-    // 1.45: „Často kupuješ“ len pre veci, ktoré treba kúpiť znova
-    val D = ShoppingHistory.DAY_MS
+    // 1.45: časy odškrtnutí sa zapisujú do histórie (pole „b“); v 1.69.10 sa z nich už nič neukazuje, ale údaj ostáva kvôli zálohe a starším telefónom
+    val D = 24L * 60 * 60 * 1000
     var g = emptyList<ShopHistoryEntry>()
     g = ShoppingHistory.record(g, "Mlieko", 0)
     g = ShoppingHistory.bought(g, "mlieko", 1 * D)
@@ -138,31 +138,15 @@ fun main() {
     g = ShoppingHistory.bought(g, "Mlieko", 5 * D) // rovnaký čas sa nezduplikuje
     val milkE = g.first { it.name == "Mlieko" }
     check("nákupy sa zapisujú", milkE.bought == listOf(1 * D, 3 * D, 5 * D))
-    check("interval = medián medzier (2 dni)", ShoppingHistory.interval(milkE) == 2 * D)
-    check("menej ako 2 nákupy = 7 dní", ShoppingHistory.interval(ShopHistoryEntry("X", 1, 0, listOf(D))) == 7 * D)
-    check("interval aspoň 1 deň", ShoppingHistory.interval(ShopHistoryEntry("X", 1, 0, listOf(D, D + 1000, D + 2000))) == D)
-    check("párny počet medzier: priemer dvoch stredných", ShoppingHistory.interval(ShopHistoryEntry("X", 1, 0, listOf(0, 2 * D, 6 * D))) == 3 * D)
-    check("hneď po kúpe sa neponúka", ShoppingHistory.due(g, emptyList(), 6 * D).isEmpty())
-    check("po obvyklom čase sa ponúka", ShoppingHistory.due(g, emptyList(), 7 * D).map { it.name } == listOf("Mlieko"))
-    check("kúpené (nevymazané) v zozname sa neponúka", ShoppingHistory.due(g, listOf(ShopItem("m", "Mlieko", true, 1, 5 * D)), 30 * D).isEmpty())
-    check("nekúpené v zozname sa neponúka", ShoppingHistory.due(g, listOf(ShopItem("m", "mlieko", false, 1)), 30 * D).isEmpty())
     g = ShoppingHistory.unbought(g, "Mlieko", 5 * D)
     check("zrušené odškrtnutie zabudne nákup", g.first { it.name == "Mlieko" }.bought == listOf(1 * D, 3 * D))
     g = ShoppingHistory.bought(g, "Mlieko", 5 * D)
-    // Chlieb: raz kúpený pred 10 dňami (týždenný interval → 10/7 po termíne), Maslo: kupuje sa každé 2 dni, posledný pred 6 dňami (3× po termíne)
     g = ShoppingHistory.bought(g, "Chlieb", 0)
     g = ShoppingHistory.record(g, "Maslo", 0)
     g = ShoppingHistory.bought(g, "Maslo", 0)
     g = ShoppingHistory.bought(g, "Maslo", 2 * D)
     g = ShoppingHistory.bought(g, "Maslo", 4 * D)
     check("nová vec pri kúpe sa pridá do histórie", g.any { it.name == "Chlieb" && it.bought == listOf(0L) })
-    check("poradie podľa toho, ako veľmi je po termíne", ShoppingHistory.due(g, emptyList(), 10 * D).map { it.name } == listOf("Maslo", "Mlieko", "Chlieb"))
-    // rovnako po termíne → rozhodne počet pridaní
-    var tie = emptyList<ShopHistoryEntry>()
-    tie = ShoppingHistory.record(tie, "A", 0); tie = ShoppingHistory.bought(tie, "A", 0)
-    tie = ShoppingHistory.record(tie, "B", 0); tie = ShoppingHistory.record(tie, "B", 0); tie = ShoppingHistory.bought(tie, "B", 0)
-    check("pri zhode rozhodne počet", ShoppingHistory.due(tie, emptyList(), 8 * D).map { it.name } == listOf("B", "A"))
-    check("limit tlačidiel", ShoppingHistory.due((1..30).fold(emptyList<ShopHistoryEntry>()) { acc, i -> ShoppingHistory.bought(acc, "Vec $i", 0) }, emptyList(), 30 * D).size == ShoppingHistory.CHIPS)
     var cap = emptyList<ShopHistoryEntry>()
     for (i in 1..15) cap = ShoppingHistory.bought(cap, "Káva", i * D)
     check("pamätá si len posledných ${ShoppingHistory.MAX_BOUGHT} nákupov", cap[0].bought.size == ShoppingHistory.MAX_BOUGHT && cap[0].bought.first() == 6 * D)
@@ -171,7 +155,6 @@ fun main() {
     val oldJson = """[{"n":"Syr","c":3,"t":${2 * D}}]"""
     val migrated = ShoppingHistory.fromJson(oldJson)
     check("stará história (bez nákupov) sa načíta", migrated.size == 1 && migrated[0].bought.isEmpty() && migrated[0].count == 3)
-    check("stará história: termín od posledného pridania", ShoppingHistory.due(migrated, emptyList(), 8 * D).isEmpty() && ShoppingHistory.due(migrated, emptyList(), 9 * D).size == 1)
     check("premenovanie prenesie nákupy", ShoppingHistory.rename(g, "Maslo", "Maslo 250 g", 11 * D).first { it.name == "Maslo 250 g" }.bought == listOf(0L, 2 * D, 4 * D))
     check("naplnenie zapíše kúpené položky ako nákup", ShoppingHistory.seed(listOf(ShopItem("x", "Džem", true, 1, 5 * D))).first().bought == listOf(5 * D))
     check("ozvena IME po Enter sa ignoruje (rovnaký text)", !ShoppingList.acceptFieldChange("Víno", "Víno"))

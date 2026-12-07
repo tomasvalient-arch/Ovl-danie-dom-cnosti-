@@ -58,8 +58,9 @@ object SunRepository {
 
     fun place(c: Context, now: Long = System.currentTimeMillis()): SunPlace {
         val cfg = PresenceStore.config(c)
-        val w = WeatherStore.settings(c).takeIf { it.source != WeatherSource.NONE }
-        return SunTimes.choose(phone(c, now), cfg.lat, cfg.lon, w?.name, w?.lat, w?.lon)
+        // 1.69.8: miesto počasia je v automatickom režime posledná zistená poloha (názov bez „(približne)“)
+        val w = WeatherStore.effective(c).takeIf { it.source != WeatherSource.NONE }
+        return SunTimes.choose(phone(c, now), cfg.lat, cfg.lon, w?.name?.let { WeatherAuto.plainName(it) }, w?.lat, w?.lon)
     }
 
     fun today(c: Context, now: Long = System.currentTimeMillis()): SunInfo {

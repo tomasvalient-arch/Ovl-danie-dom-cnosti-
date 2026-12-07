@@ -73,6 +73,44 @@ object Http {
         }
     }
 
+    /** Znaková sada z hlavičky Content-Type („text/html; charset=windows-1250“), inak UTF-8. */
+    fun charsetOf(contentType: String?): java.nio.charset.Charset {
+        val name = contentType.orEmpty().split(';').map { it.trim() }
+            .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+            ?.substringAfter('=')?.trim('"', '\'', ' ')
+        return runCatching { if (name.isNullOrBlank()) Charsets.UTF_8 else java.nio.charset.Charset.forName(name) }.getOrDefault(Charsets.UTF_8)
+    }
+
+    /**
+     * GET webovej stránky (import receptu): najviac [maxBytes] (zvyšok sa zahodí, aby obrovská stránka nezahltila pamäť)
+     * a text podľa znakovej sady servera (staršie slovenské weby posielajú windows-1250).
+     */
+    fun getPage(url: String, headers: Map<String, String> = emptyMap(), maxBytes: Int = 3_000_000, connectMs: Int = 10_000, readMs: Int = 20_000): Reply {
+        val c = URL(url).openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "GET"
+            c.connectTimeout = connectMs
+            c.readTimeout = readMs
+            c.useCaches = false
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            val code = c.responseCode
+            val stream = if (code >= 400) c.errorStream else c.inputStream
+            val bytes = stream?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                while (out.size() < maxBytes) {
+                    val n = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: ByteArray(0)
+            return Reply(code, String(bytes, charsetOf(c.contentType)), c.getHeaderField("Retry-After"))
+        } finally {
+            c.disconnect()
+        }
+    }
+
     /** Stiahne telo do súboru (príloha). Vráti HTTP kód. */
     fun downloadTo(url: String, dest: java.io.File, headers: Map<String, String> = emptyMap(), connectMs: Int = 15_000, readMs: Int = 60_000): Int {
         val c = URL(url).openConnection() as HttpURLConnection

@@ -103,6 +103,30 @@ fun main() {
     check("na konci okna už retry nie je", MorningBrief.nextRetry(LocalDateTime.of(2026, 11, 23, 9, 50), seven, null) == null)
     check("ešte v okne je retry", MorningBrief.nextRetry(LocalDateTime.of(2026, 11, 23, 9, 44), seven, null) == LocalDateTime.of(2026, 11, 23, 9, 59))
 
+    // ---------------------------------------------------------------- senzory (1.69)
+    fun sch(vararg p: Pair<String, DpSchema>) = mapOf(*p)
+    fun sensor(name: String, cat: String, schema: Map<String, DpSchema>) =
+        Device(id = name, name = name, ip = "", devId = "s-$name", localKey = "", category = cat, schema = schema, gatewayId = "gw", cid = "c-$name")
+    val door = sensor("Okno spálňa", "mcs", sch("1" to DpSchema("doorcontact_state", DpType.BOOLEAN), "2" to DpSchema("battery_percentage", DpType.INTEGER, min = 0, max = 100)))
+    val climateS = sensor("Obývačka", "wsdcg", sch("1" to DpSchema("va_temperature", DpType.INTEGER, unit = "°C", scale = 1), "2" to DpSchema("va_humidity", DpType.INTEGER, unit = "%")))
+    val leak = sensor("Kúpeľňa", "sj", sch("1" to DpSchema("watersensor_state", DpType.ENUM, range = listOf("normal", "alarm")), "4" to DpSchema("battery_percentage", DpType.INTEGER)))
+    val h = 60L * 60 * 1000
+    val sn = MorningBrief.sensors(listOf(
+        SensorSnapshot(door, mapOf("1" to true, "2" to 10), 2 * h),
+        SensorSnapshot(climateS, mapOf("1" to 214, "2" to 48), 1 * h),
+        SensorSnapshot(leak, mapOf("1" to "alarm", "4" to 90), 10 * 60 * 1000L),
+    ))
+    check("senzory: otvorené okno, teplota, únik vody, slabá batéria", sn != null && sn.open == listOf("Okno spálňa") && sn.alarms == listOf("Únik vody – Kúpeľňa") &&
+        sn.climate == listOf("Obývačka 21,4 °C · 48 %") && sn.lowBattery == listOf("Okno spálňa"))
+    val tx = MorningBrief.compose(BriefContent(date = today, weather = weather, sensors = sn))
+    check("senzory: poplach je prvý riadok (vidno ho aj v zbalenej notifikácii)", tx.short == "Pozor: Únik vody – Kúpeľňa")
+    check("senzory: riadky Doma / Otvorené / Slabá batéria", tx.lines.contains("Doma: Obývačka 21,4 °C · 48 %") && tx.lines.contains("Otvorené: Okno spálňa") && tx.lines.contains("Slabá batéria: Okno spálňa"))
+    val old = MorningBrief.sensors(listOf(SensorSnapshot(climateS, mapOf("1" to 214, "2" to 48), 7 * h), SensorSnapshot(door, mapOf("1" to true, "2" to 80), 80 * h)))
+    check("senzory: stará teplota (7 h) a staré otvorené okno (80 h) sa nehlásia", old == null)
+    check("senzory: zatvorené a sucho = nič", MorningBrief.sensors(listOf(SensorSnapshot(door, mapOf("1" to false, "2" to 80), h), SensorSnapshot(leak, mapOf("1" to "normal"), h))) == null)
+    check("senzory: bez senzorov sa text nemení", MorningBrief.compose(BriefContent(date = today, weather = weather)).lines == MorningBrief.compose(BriefContent(date = today, weather = weather, sensors = null)).lines)
+    check("senzory: veľa otvorených = 4 mená a ešte N", MorningBrief.sensorLines(BriefSensors(open = (1..6).map { "O$it" })) == listOf("Otvorené: O1, O2, O3, O4 a ešte 2"))
+
     if (failed > 0) { println("MorningBriefTest: $failed chýb"); exitProcess(1) }
     println("MorningBriefTest: všetko OK")
 }

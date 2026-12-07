@@ -155,6 +155,7 @@ internal fun HouseholdSettingsScreen(onBack: () -> Unit, onShare: () -> Unit, on
     var cfg by remember(tick) { mutableStateOf(PresenceStore.config(context)) }
     val status = remember(tick) { PresenceStore.status(context) }
     val members = remember(tick) { HouseholdStore.members(context) }
+    val netPresence = remember(tick) { HouseholdStore.netPresence(context) }
     var name by remember(tick) { mutableStateOf(HouseholdStore.name(context)) }
     var showInvite by remember { mutableStateOf(false) }
     var joinText by remember { mutableStateOf("") }
@@ -215,7 +216,9 @@ internal fun HouseholdSettingsScreen(onBack: () -> Unit, onShare: () -> Unit, on
                 statusGood = cfg.enabled && status.state == PresenceState.HOME,
                 self = true,
             )
-            if (members.isEmpty()) {
+            val others = HousePresence.statuses(members, netPresence, HouseholdStore.phoneId(context), now, cfg.memberWindowMs,
+                cfg.enabled && status.state == PresenceState.HOME)
+            if (others.isEmpty()) {
                 Text(
                     "Zatiaľ žiadny ďalší telefón.",
                     style = MaterialTheme.typography.bodySmall,
@@ -223,18 +226,32 @@ internal fun HouseholdSettingsScreen(onBack: () -> Unit, onShare: () -> Unit, on
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            members.sortedByDescending { it.lastSeen }.forEach { m ->
-                val home = HouseDecision.isHome(m, now, cfg.memberWindowMs)
+            // 1.69.15: tento telefón je 12 h a viac mimo domu – mená ostanú, stav a časy ostatných sa neukazujú
+            val hidden = PresenceStore.othersHidden(context, now)
+            if (hidden && others.isNotEmpty()) {
+                Text(
+                    "Stav ostatných sa neukazuje, lebo je tento telefón mimo domu viac ako 12 hodín. Po návrate domov sa ukáže znova.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            (if (hidden) others.sortedBy { it.name.lowercase() } else others.sortedByDescending { it.at }).forEach { m ->
                 PersonRow(
                     name = m.name,
-                    caption = "Naposledy ${agoText(m.lastSeen, now)}",
-                    status = if (home) "Doma" else "Mimo domu",
-                    statusGood = home,
+                    caption = if (hidden) null
+                        else if (m.at > 0L) "Naposledy ${agoText(m.at, now)}" + (if (m.viaNet) " · cez internet" else " · domáca WiFi") else "Zatiaľ žiadna správa",
+                    status = if (hidden) null else HousePresence.rowStatus(m),
+                    statusGood = !hidden && m.where == Whereabouts.HOME,
                     onRemove = { HouseholdStore.remove(context, m.id); tick++ },
                 )
             }
         }
-        InfoHint("Telefóny si v domácej WiFi posielajú správu „som doma“ (bez cloudu, podpísanú kľúčom domácnosti). Keď odíde jeden a druhý je doma, svetlá sa nezhasnú.")
+        InfoHint("Telefóny si v domácej WiFi posielajú správu „som doma“ (bez cloudu, podpísanú kľúčom domácnosti). Keď odíde jeden a druhý je doma, svetlá sa nezhasnú. " +
+            "Od 1.69.14 posielajú aj šifrovanú správu doma / nie doma cez internet (pri príchode, odchode a doma asi raz za 30 min), takže je to vidno aj mimo domu – " +
+            "nie hneď, ale do pár minút. Funguje, len keď má Domov 1.69.14 a zapnutý Príchod a odchod aj druhý telefón. " +
+            "Od 1.69.15: keď je tento telefón mimo domácej WiFi 12 hodín a viac, stav ostatných sa tu ani na karte Domov neukazuje (po návrate domov znova). " +
+            "Automatika (odchod, fritéza) ho používa ďalej.")
 
         SectionLabel("Okno prítomnosti")
         DomovCard(padding = 14.dp, spacing = 10.dp) {

@@ -5,6 +5,7 @@ import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -16,7 +17,11 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
@@ -388,6 +393,349 @@ public final class TuyaDevice {
         }
     }
 
+    // ---------------------------------------------------------------- trvalé spojenie s bránou
+
+    /** Poslucháč trvalého spojenia s bránou ({@link Link}). Volá sa z vlákna spojenia. */
+    public interface LinkListener {
+        /** Rámec od brány: [cid] podzariadenia z textu (prázdne = brána sama alebo bez cid); [text] je dešifrovaný JSON. */
+        void onFrame(String cid, int cmd, int retcode, String text);
+
+        /** Spojenie nadviazané (up = true) alebo stratené; [info] na záznam. */
+        void onLink(boolean up, String info);
+    }
+
+    /**
+     * Čakanie pred ďalším pokusom o spojenie po [failures] neúspechoch za sebou: 2, 4, 8, 16, 32, 60, 60… s.
+     * Brána zvláda len pár spojení naraz (Smart Life, druhý telefón), preto sa nesmie búšiť dookola.
+     */
+    public static long backoffMs(int failures) {
+        if (failures <= 0) {
+            return 2000L;
+        }
+        return Math.min(60_000L, 2000L << Math.min(failures, 5));
+    }
+
+    /** cid z textu hlásenia ({"cid":…} alebo {"data":{"cid":…}}), alebo prázdny reťazec. */
+    public static String cidOf(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        Matcher m = CID_IN_TEXT.matcher(text);
+        return m.find() ? m.group(1) : "";
+    }
+
+    /**
+     * Otvorí trvalé spojenie s bránou (tento objekt = brána, bez cid). Spojenie beží vo vlastnom vlákne, hlási všetky
+     * rámce všetkých podzariadení, raz za ~9 s pošle heartbeat a po výpadku sa znova pripojí s rastúcim čakaním
+     * ({@link #backoffMs}). Príkazy a dotazy pre podzariadenia idú tým istým spojením, takže telefón drží u brány
+     * najviac jedno spojenie. Zavrieť cez {@link Link#close()}.
+     */
+    public Link openLink(LinkListener listener) {
+        if (!cid.isEmpty()) {
+            throw new IllegalStateException("Trvalé spojenie sa otvára k bráne, nie k podzariadeniu");
+        }
+        Link l = new Link(listener);
+        l.thread.start();
+        return l;
+    }
+
+    /** Trvalé spojenie s bránou. Metódy na posielanie sú vláknovo bezpečné. */
+    public final class Link implements Closeable {
+        /** Bez akéhokoľvek rámca (ani odpovede na heartbeat) takto dlho = spojenie je mŕtve. */
+        private static final long DEAD_MS = 30_000L;
+        private final LinkListener listener;
+        private final Object writeLock = new Object();
+        /** Čakajúci na stav podzariadenia (cid -> čakajúci); na to isté cid môže čakať viac vlákien naraz. */
+        private final Map<String, List<Object[]>> waiters = new ConcurrentHashMap<>();
+        private final Thread thread;
+        private volatile Session session;
+        private volatile boolean closed;
+        private volatile int failures;
+        private volatile long lastFrameAt;
+        /** Príkazy podzariadeniam idú po jednom: potvrdenie sa páruje s požiadavkou podľa poradového čísla. */
+        private final Object setLock = new Object();
+        private volatile AckWait pendingAck;
+        /** Koľko príkazov za sebou brána nepotvrdila (po dvoch sa čaká už len krátko, aby hromadné vypnutie nezdržovalo). */
+        private int noAckStreak;
+
+        Link(LinkListener listener) {
+            this.listener = listener;
+            this.thread = new Thread(this::run, "domov-gw-link");
+            this.thread.setDaemon(true);
+        }
+
+        /** Je spojenie práve otvorené? */
+        public boolean isUp() {
+            return session != null && !closed;
+        }
+
+        /** Koľko pokusov o spojenie za sebou zlyhalo (0 = posledný sa podaril). */
+        public int failures() {
+            return failures;
+        }
+
+        /** Vyžiada stav podzariadenia; odpoveď príde cez poslucháča. */
+        public void query(String subCid) throws IOException {
+            checkCid(subCid);
+            write(proto >= 34 ? CMD_QUERY_NEW : CMD_QUERY, queryJson(proto, devId, subCid, now()), false, null);
+        }
+
+        /** Nastaví hodnoty podzariadenia (dpsJson = {"1":true}); potvrdenie a hlásenie zmeny prídu cez poslucháča. */
+        public void set(String subCid, String dpsJson) throws IOException {
+            checkCid(subCid);
+            write(controlCmd(), controlJson(proto, devId, subCid, dpsJson, now()), true, null);
+        }
+
+        /**
+         * Nastaví hodnoty podzariadenia a počká (najviac [timeoutMs]) na odpoveď brány. Príkazy idú po jednom.
+         * Vráti 0 = brána príkaz prijala (potvrdením, alebo hlásením, že podzariadenie má požadované hodnoty),
+         * nenulový kód = brána príkaz odmietla (nič sa nezmenilo), null = bez odpovede (niektoré brány príkazy
+         * nepotvrdzujú; príkaz mohol prejsť). Ak sa spojenie počas čakania preruší, vyhodí IOException (príkaz mohol aj
+         * nemusel prejsť; príkazy sú absolútne hodnoty, takže ich zopakovanie nič nepokazí).
+         */
+        public Integer setAwait(String subCid, String dpsJson, long timeoutMs) throws IOException {
+            checkCid(subCid);
+            synchronized (setLock) {
+                AckWait a = new AckWait(subCid, pairsOf(dpsJson));
+                pendingAck = a;
+                try {
+                    write(controlCmd(), controlJson(proto, devId, subCid, dpsJson, now()), true, a);
+                    long end = System.currentTimeMillis() + (noAckStreak >= 2 ? Math.min(timeoutMs, 400L) : timeoutMs);
+                    synchronized (a) {
+                        while (!a.done && !a.aborted && !closed) {
+                            long left = end - System.currentTimeMillis();
+                            if (left <= 0) {
+                                break;
+                            }
+                            try {
+                                a.wait(left);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new InterruptedIOException("Čakanie na potvrdenie príkazu prerušené");
+                            }
+                        }
+                        if (a.done) {
+                            noAckStreak = 0;
+                            return a.retcode;
+                        }
+                        if (a.aborted || closed) {
+                            throw new IOException("Spojenie s bránou sa prerušilo pred potvrdením príkazu");
+                        }
+                    }
+                    noAckStreak++;
+                    return null;
+                } finally {
+                    pendingAck = null;
+                }
+            }
+        }
+
+        /**
+         * Vyžiada stav podzariadenia a počká na prvý rámec s hodnotami (dps) od neho, najviac [timeoutMs].
+         * Ak nepríde, vyhodí SocketTimeoutException (batériový senzor spí, podzariadenie je offline).
+         */
+        public String queryAwait(String subCid, long timeoutMs) throws IOException {
+            Object[] w = new Object[1];
+            waiters.computeIfAbsent(subCid, k -> new CopyOnWriteArrayList<>()).add(w);
+            try {
+                query(subCid);
+                long end = System.currentTimeMillis() + timeoutMs;
+                synchronized (w) {
+                    while (w[0] == null) {
+                        long left = end - System.currentTimeMillis();
+                        if (left <= 0 || closed) {
+                            break;
+                        }
+                        try {
+                            w.wait(left);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                List<Object[]> l = waiters.get(subCid);
+                if (l != null) {
+                    l.remove(w);
+                }
+            }
+            if (w[0] == null) {
+                throw new SocketTimeoutException("Podzariadenie neodpovedalo (býva vybité, spí alebo je mimo dosahu)");
+            }
+            return (String) w[0];
+        }
+
+        private void checkCid(String subCid) {
+            if (subCid == null || subCid.isEmpty() || !CID_OK.matcher(subCid).matches()) {
+                throw new IllegalArgumentException("Neplatné ID podzariadenia (cid)");
+            }
+        }
+
+        private void write(int cmd, String json, boolean withHeader, AckWait ack) throws IOException {
+            Session s = session;
+            if (s == null || closed) {
+                throw new IOException("Spojenie s bránou nie je otvorené");
+            }
+            synchronized (writeLock) {
+                try {
+                    if (ack != null) {
+                        ack.seq = s.nextSeq(); // pred odoslaním, aby rýchla odpoveď nikdy nepredbehla zápis
+                    }
+                    s.send(cmd, json.getBytes(StandardCharsets.UTF_8), withHeader);
+                } catch (IOException | RuntimeException e) {
+                    s.close(); // vlákno spojenia to zistí a znova sa pripojí
+                    throw e instanceof IOException ? (IOException) e : new IOException(e);
+                }
+            }
+        }
+
+        private void run() {
+            byte[] hb = ("{\"gwId\":\"" + devId + "\",\"devId\":\"" + devId + "\"}").getBytes(StandardCharsets.UTF_8);
+            while (!closed) {
+                String why;
+                try (Session s = new Session()) {
+                    session = s;
+                    lastFrameAt = System.currentTimeMillis();
+                    long lastHb = 0;
+                    boolean announced = false;
+                    while (!closed) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastHb > 9000) {
+                            synchronized (writeLock) {
+                                s.send(CMD_HEART_BEAT, hb, false);
+                            }
+                            lastHb = now;
+                        }
+                        Frame f = s.poll(1000);
+                        if (f == null) {
+                            if (System.currentTimeMillis() - lastFrameAt > DEAD_MS) {
+                                throw new IOException("brána neodpovedá");
+                            }
+                            continue;
+                        }
+                        lastFrameAt = System.currentTimeMillis();
+                        if (!announced) {
+                            // až prvá odpoveď (napr. na heartbeat) potvrdí, že nás brána naozaj prijala
+                            announced = true;
+                            failures = 0;
+                            safeLink(true, "pripojené");
+                        }
+                        if (f.cmd == CMD_HEART_BEAT) {
+                            continue;
+                        }
+                        String t = text(f);
+                        String c = cidOf(t);
+                        boolean rejected = acknowledge(f, c, t);
+                        if (rejected) {
+                            continue; // odmietnutie príkazu hlási volajúcemu setAwait, poslucháč ho nepotrebuje
+                        }
+                        if (!c.isEmpty() && t.contains("dps")) {
+                            List<Object[]> l = waiters.get(c);
+                            if (l != null) {
+                                for (Object[] w : l) {
+                                    synchronized (w) {
+                                        if (w[0] == null) {
+                                            w[0] = t;
+                                        }
+                                        w.notifyAll();
+                                    }
+                                }
+                            }
+                        }
+                        if (!t.isEmpty() || f.retcode != 0) {
+                            try {
+                                listener.onFrame(c, f.cmd, f.retcode, t);
+                            } catch (RuntimeException ignored) {
+                                // chyba poslucháča nesmie zhodiť spojenie
+                            }
+                        }
+                    }
+                    why = "zatvorené";
+                } catch (IOException | RuntimeException e) {
+                    why = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                } finally {
+                    session = null;
+                    abortPendingAck();
+                }
+                if (closed) {
+                    break;
+                }
+                long wait = backoffMs(failures);
+                failures = failures + 1;
+                safeLink(false, "spojenie prerušené: " + why + ", ďalší pokus o " + (wait / 1000) + " s");
+                long end = System.currentTimeMillis() + wait;
+                while (!closed && System.currentTimeMillis() < end) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        /**
+         * Ak čaká príkaz (setAwait), spáruje s ním rámec: odpoveď na príkaz s rovnakým poradovým číslom, alebo hlásenie
+         * toho istého podzariadenia, ktoré už obsahuje aspoň jednu z nastavovaných hodnôt. Vráti true, ak ide o
+         * odmietnutie príkazu (nenulový kód).
+         */
+        private boolean acknowledge(Frame f, String c, String t) {
+            AckWait a = pendingAck;
+            if (a == null) {
+                return false;
+            }
+            boolean reply = (f.cmd == CMD_CONTROL || f.cmd == CMD_CONTROL_NEW) && f.seq == a.seq;
+            boolean report = !reply && f.cmd == CMD_STATUS && f.retcode == 0 && c.equals(a.cid) && a.matches(t);
+            if (!reply && !report) {
+                return false;
+            }
+            synchronized (a) {
+                if (!a.done) {
+                    a.retcode = reply ? f.retcode : 0;
+                    a.done = true;
+                }
+                a.notifyAll();
+            }
+            return reply && f.retcode != 0;
+        }
+
+        private void abortPendingAck() {
+            AckWait a = pendingAck;
+            if (a != null) {
+                synchronized (a) {
+                    a.aborted = true;
+                    a.notifyAll();
+                }
+            }
+        }
+
+        private void safeLink(boolean up, String info) {
+            try {
+                listener.onLink(up, info);
+            } catch (RuntimeException ignored) {
+                // nič
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            Session s = session;
+            if (s != null) {
+                s.close();
+            }
+            abortPendingAck();
+            for (List<Object[]> l : waiters.values()) {
+                for (Object[] w : l) {
+                    synchronized (w) {
+                        w.notifyAll();
+                    }
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- spojenie
 
     /** Zariadenie odpovedalo s nenulovým návratovým kódom (napr. 1 = príkaz odmietnuté alebo zaneprázdnené). */
@@ -398,6 +746,55 @@ public final class TuyaDevice {
             super("Zariadenie vrátilo chybu (kód " + code + ")");
             this.code = code;
         }
+    }
+
+    /** Príkaz podzariadeniu čakajúci na odpoveď brány (jeden naraz na spojenie). */
+    private static final class AckWait {
+        final String cid;
+        /** Nastavované hodnoty (dp -> hodnota ako JSON text); podľa nich sa pozná hlásenie, že príkaz prešiel. */
+        final Map<String, String> want;
+        volatile int seq;
+        boolean done;
+        boolean aborted;
+        int retcode;
+
+        AckWait(String cid, Map<String, String> want) {
+            this.cid = cid;
+            this.want = want;
+        }
+
+        /** Hlásenie obsahuje aspoň jednu z nastavovaných hodnôt presne tak, ako sme ju poslali. */
+        boolean matches(String report) {
+            if (want.isEmpty() || report == null) {
+                return false;
+            }
+            Matcher blk = DPS_BLOCK.matcher(report);
+            if (!blk.find()) {
+                return false;
+            }
+            Matcher p = DP_PAIR.matcher(blk.group(1));
+            while (p.find()) {
+                if (p.group(2).equals(want.get(p.group(1)))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static final Pattern DPS_BLOCK = Pattern.compile("\"dps\"\\s*:\\s*\\{([^}]*)\\}");
+    private static final Pattern DP_PAIR = Pattern.compile("\"(\\d+)\"\\s*:\\s*(true|false|-?\\d+(?:\\.\\d+)?|\"[^\"]*\")");
+
+    /** Dvojice dp -> hodnota z textu {"1":true,"2":500}; nerozpoznané časti sa preskočia. */
+    static Map<String, String> pairsOf(String dpsJson) {
+        Map<String, String> m = new HashMap<>();
+        if (dpsJson != null) {
+            Matcher p = DP_PAIR.matcher(dpsJson);
+            while (p.find()) {
+                m.put(p.group(1), p.group(2));
+            }
+        }
+        return m;
     }
 
     private static final class Frame {
@@ -444,10 +841,18 @@ public final class TuyaDevice {
             }
         }
 
-        void send(int cmd, byte[] plain, boolean withHeader) throws IOException {
-            byte[] frame = buildFrame(seq++, cmd, plain, withHeader, key);
+        /** Pošle rámec a vráti jeho poradové číslo (brána ním odpovedá na požiadavku). */
+        int send(int cmd, byte[] plain, boolean withHeader) throws IOException {
+            int used = seq++;
+            byte[] frame = buildFrame(used, cmd, plain, withHeader, key);
             out.write(frame);
             out.flush();
+            return used;
+        }
+
+        /** Poradové číslo, ktoré dostane nasledujúci rámec (platí, ak sa posiela len pod jedným zámkom). */
+        int nextSeq() {
+            return seq;
         }
 
         /**

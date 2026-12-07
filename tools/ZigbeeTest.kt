@@ -177,5 +177,27 @@ fun main() {
     val found2 = TuyaCloudClient(CloudConfig("id", "secret"), fake2, clock = { 1700000000123L }).devices()
     check("cloud: jediná brána v účte dostane podzariadenia, cid z uuid", found2.first { it.id == "z1" }.let { it.parentId == "gw1" && it.cid == "u1" })
 
+    // ---------------------------------------------------------------- trvalé spojenie (GatewayHub, 1.69)
+    val gLink = gw()
+    val dimLink = sub("dim", "node-dim", "tgq")
+    val lonely = Device(id = "g2", name = "Brána 2", ip = "192.168.1.10", devId = "gw2", localKey = "0123456789abcdef", version = "3.5", category = "wg2")
+    val noIp = Device(id = "g3", name = "Brána 3", ip = "", devId = "gw3", localKey = "0123456789abcdef", version = "3.5", category = "wg2")
+    val sub3 = Device(id = "s3", name = "S3", ip = "", devId = "sub-s3", localKey = "", category = "kg", gatewayId = "gw3", cid = "n3")
+    val all = listOf(gLink, dimLink, lonely, noIp, sub3)
+    Gateways.update(all)
+    check("trvalé spojenie len s bránou, ktorá má podzariadenia a IP", Gateways.linkTargets(all).map { it.devId } == listOf("gw1"))
+    check("hlásenie sa priradí podzariadeniu podľa brány a cid", Gateways.childOf("gw1", "node-dim")?.id == "dim" && Gateways.childOf("gw2", "node-dim") == null && Gateways.childOf("gw1", "") == null)
+    check("podzariadenia brány", Gateways.childrenOf("gw1").map { it.id } == listOf("dim"))
+    val pushed = Gateways.mergePush(mapOf("1" to true, "2" to 500, "3" to 10), mapOf("2" to 120))
+    check("hlásenie s jednou hodnotou doplní posledný stav", pushed == mapOf("1" to true, "2" to 120, "3" to 10) && pushed.keys.toList() == listOf("1", "2", "3"))
+    check("poradie DP číselne (101 za 3)", Gateways.mergePush(mapOf("3" to 1), mapOf("101" to "none", "20" to 2)).keys.toList() == listOf("3", "20", "101"))
+
+    // ---------------------------------------------------------------- zoznam podzariadení z brány (Z8, 1.69)
+    val subs = Gateways.parseSubdevs(listOf("{\"data\":{\"online\":[\"node-dim\",\"a1b2c3d4e5\"],\"offline\":[\"node-x\"],\"nearby\":[]},\"reqType\":\"subdev_online_stat_query\"}"))
+    check("zoznam podzariadení: online a offline", subs?.online == listOf("node-dim", "a1b2c3d4e5") && subs.offline == listOf("node-x"))
+    check("iná odpoveď nie je zoznam", Gateways.parseSubdevs(listOf("{\"dps\":{}}")) == null)
+    val summary = Gateways.subdevSummary(gLink, subs!!)
+    check("zhrnutie: počty a chýbajúce v appke (skryté cid)", summary.contains("3 podzariadení: 2 online, 1 offline") && summary.contains("V appke chýba 2") && !summary.contains("a1b2c3d4e5"))
+
     println("ZigbeeTest: všetko OK")
 }

@@ -543,12 +543,17 @@ private fun HouseholdSection(cfg: PresenceConfig, status: PresenceStatus, member
         Text("Kto je doma", fontWeight = FontWeight.Medium)
         Text("• ${HouseholdStore.name(context)} (tento telefón) – " +
             if (!cfg.enabled) "automatika vypnutá" else status.state.title)
-        if (members.isEmpty()) Note("Zatiaľ sa neozval žiadny iný telefón. Pridaj ho tlačidlom Pridať člena vyššie.")
-        members.sortedByDescending { it.lastSeen }.forEach { m ->
-            val home = HouseDecision.isHome(m, now, cfg.memberWindowMs)
+        val others = HousePresence.statuses(members, HouseholdStore.netPresence(context), HouseholdStore.phoneId(context), now, cfg.memberWindowMs,
+            cfg.enabled && status.state == PresenceState.HOME)
+        if (others.isEmpty()) Note("Zatiaľ sa neozval žiadny iný telefón. Pridaj ho tlačidlom Pridať člena vyššie.")
+        // 1.69.15: tento telefón je 12 h a viac mimo domu – mená ostanú, stav a časy ostatných sa neukazujú
+        val hidden = PresenceStore.othersHidden(context, now)
+        if (hidden && others.isNotEmpty()) Note("Stav ostatných sa neukazuje, lebo je tento telefón mimo domu viac ako 12 hodín. Po návrate domov sa ukáže znova.")
+        (if (hidden) others.sortedBy { it.name.lowercase() } else others.sortedByDescending { it.at }).forEach { m ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "• ${m.name} – " + (if (home) "doma" else "preč alebo telefón spí") + " (naposledy ${agoText(m.lastSeen, now)})",
+                    if (hidden) "• ${m.name}" else "• ${m.name} – " + HousePresence.rowStatus(m).lowercase() +
+                        (if (m.at > 0L) " (naposledy ${agoText(m.at, now)}" + (if (m.viaNet) ", cez internet)" else ")") else ""),
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = { HouseholdStore.remove(context, m.id) }) { Text("Odstrániť") }

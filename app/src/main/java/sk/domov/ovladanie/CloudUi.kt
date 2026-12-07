@@ -327,9 +327,9 @@ fun HelpScreen(onBack: () -> Unit) {
                 "2. Na prvom telefóne: Nastavenia → Záloha → Export zariadení → Zdieľať / Uložiť a pošli súbor na druhý telefón. Export obsahuje " +
                 "zariadenia aj kľúč domácnosti. (Ak už druhý telefón zariadenia má, stačí Nastavenia → Domácnosť a synchronizácia → Pozvánka textom.)\n" +
                 "3. Na druhom telefóne: Nastavenia → Zariadenia → Import zariadení → vyber súbor (alebo vlož pozvánku v Nastavenia → Domácnosť a synchronizácia).\n" +
-                "4. Na oboch telefónoch nastav v Domácnosť a synchronizácia meno tohto telefónu (napr. Tomáš, Jana).\n" +
+                "4. Na každom telefóne nastav v Domácnosť a synchronizácia meno tohto telefónu (napr. Tomáš, Jana).\n" +
                 "5. Na druhom telefóne doma na WiFi ťukni Toto je moja domáca WiFi, vyber zariadenia a zapni automatiku. Povoľ " +
-                "notifikácie a vypni optimalizáciu batérie. Automatika musí byť zapnutá na oboch telefónoch – inak sa telefón doma neozýva.\n" +
+                "notifikácie a vypni optimalizáciu batérie. Automatika musí byť zapnutá na všetkých telefónoch – inak sa telefón doma neozýva.\n" +
                 "6. Do minúty sa v časti Kto je doma objaví druhý telefón.\n" +
                 "Ak odíde naraz viac členov, svetlá ostanú svietiť a príde notifikácia s tlačidlom Aj tak zhasnúť (potrebuje Tuya cloud).",
         )

@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,10 +41,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -64,11 +68,11 @@ fun CalendarScreen(onBack: () -> Unit, startAdd: Boolean = false) {
     val myId = remember { HouseholdStore.phoneId(context) }
     val people = Calendar.people(myId, HouseholdStore.name(context), HouseholdStore.members(context))
     var events by remember { mutableStateOf(EventsStore.visible(context)) }
-    var month by remember { mutableStateOf(YearMonth.now()) }
-    var selected by remember { mutableStateOf(LocalDate.now()) }
-    var view by remember { mutableIntStateOf(0) }
-    var adding by remember { mutableStateOf(startAdd) }
-    var editing by remember { mutableStateOf<EventItem?>(null) }
+    var month by rememberSaveable { mutableStateOf(YearMonth.now()) }
+    var selected by rememberSaveable { mutableStateOf(LocalDate.now()) }
+    var view by rememberSaveable { mutableIntStateOf(0) }
+    var adding by rememberSaveable { mutableStateOf(startAdd) }
+    var editing by rememberSaveable(stateSaver = Saveables.event) { mutableStateOf<EventItem?>(null) }
     DisposableEffect(Unit) {
         val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, k ->
             if (k == null || k == "events") events = EventsStore.visible(context)
@@ -146,7 +150,10 @@ fun CalendarScreen(onBack: () -> Unit, startAdd: Boolean = false) {
                     today = today,
                     events = events,
                     myId = myId,
-                    onSelect = { selected = it },
+                    onSelect = {
+                        selected = it
+                        month = YearMonth.from(it) // po prechode týždňa cez hranicu mesiaca ukazuje mesačný pohľad správny mesiac
+                    },
                 )
             }
             DayList(
@@ -452,6 +459,10 @@ private fun DayList(
                         val sub = buildString {
                             val t = Events.timeRange(e)
                             if (t.isNotEmpty()) append(t)
+                            Events.rule(e)?.let {
+                                if (isNotEmpty()) append(" · ")
+                                append(Events.repeatText(it, Events.start(e)))
+                            }
                             val who = Calendar.audienceLabel(e, people)
                             if (who.isNotEmpty()) {
                                 if (isNotEmpty()) append(" · ")
@@ -497,44 +508,74 @@ private fun EventFormScreen(
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val today = LocalDate.now()
-    var birthday by remember { mutableStateOf(initial?.birthday == true) }
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var date by remember {
+    // 1.69.7: typ pod názvom (Udalosť / Narodeniny); predvolene Udalosť. rememberSaveable, aby otočenie typ nezahodilo.
+    var eventType by rememberSaveable { mutableStateOf(Calendar.eventType(initial)) }
+    var typeMenu by rememberSaveable { mutableStateOf(false) }
+    val birthday = eventType == Calendar.EventType.BIRTHDAY
+    val typeLocked = Calendar.typeLocked(initial)
+    var name by rememberSaveable { mutableStateOf(initial?.name.orEmpty()) }
+    var date by rememberSaveable {
         mutableStateOf(
-            if (initial != null) Events.safeDate(if (initial.yearly) defaultDate.year else maxOf(initial.year, 1), initial.month, initial.day)
-            else defaultDate,
+            if (initial != null) {
+                val y = when {
+                    initial.birthday && initial.year > 0 -> initial.year
+                    // 1.69.5: opakovaná udalosť – uložený dátum je prvý výskyt aj s rokom (aj pri „každé 2 roky“)
+                    Events.rule(initial) != null -> maxOf(initial.year, 1)
+                    // 29. 2. v nepriestupnom roku by sa pri úprave potichu uložil ako 28. 2.
+                    initial.yearly && initial.month == 2 && initial.day == 29 && !java.time.Year.isLeap(defaultDate.year.toLong()) -> DatePick.LEAP_YEAR
+                    initial.yearly -> defaultDate.year
+                    else -> maxOf(initial.year, 1)
+                }
+                Events.safeDate(y, initial.month, initial.day)
+            } else defaultDate,
         )
     }
-    var yearKnown by remember { mutableStateOf((initial?.year ?: 0) > 0 && initial?.birthday == true) }
-    var birthYear by remember { mutableStateOf(if ((initial?.year ?: 0) > 0) initial!!.year else today.year - 30) }
-    var meninyOn by remember { mutableStateOf(initial != null && Events.hasMeniny(initial)) }
-    var meninyDate by remember {
+    var yearKnown by rememberSaveable { mutableStateOf((initial?.year ?: 0) > 0 && initial?.birthday == true) }
+    var birthYear by rememberSaveable { mutableStateOf(if ((initial?.year ?: 0) > 0) initial!!.year else today.year - 30) }
+    // narodeniny so známym rokom: riadok aj výber dátumu ukazujú rok narodenia (do 1.68.2 rok z kalendára, ktorý sa
+    // potom po „Potvrdiť“ uložil ako rok narodenia – vek zmizol)
+    fun shownDate(): LocalDate = if (birthday && yearKnown) Events.safeDate(birthYear, date.monthValue, date.dayOfMonth) else date
+    var meninyOn by rememberSaveable { mutableStateOf(initial != null && Events.hasMeniny(initial)) }
+    var meninyDate by rememberSaveable {
         mutableStateOf(
             if (initial != null && Events.hasMeniny(initial)) Events.safeDate(DatePick.LEAP_YEAR, initial.meninyMonth, initial.meninyDay)
             else defaultDate,
         )
     }
-    var allDay by remember { mutableStateOf(initial == null || initial.startMin < 0 || initial.birthday) }
-    var startMin by remember { mutableStateOf(if (initial != null && initial.startMin >= 0) initial.startMin else 14 * 60) }
-    var endMin by remember { mutableStateOf(if (initial != null && initial.endMin > 0) initial.endMin else 15 * 60) }
-    var yearly by remember { mutableStateOf(initial?.yearly == true || initial?.birthday == true) }
-    var offsets by remember { mutableStateOf(initial?.offsets ?: listOf(0)) }
-    var remindMin by remember { mutableStateOf(if (initial != null) initial.remindMin else 60) }
+    var allDay by rememberSaveable { mutableStateOf(initial == null || initial.startMin < 0 || initial.birthday) }
+    var startMin by rememberSaveable { mutableStateOf(if (initial != null && initial.startMin >= 0) initial.startMin else 14 * 60) }
+    var endMin by rememberSaveable { mutableStateOf(if (initial != null && initial.endMin > 0) initial.endMin else 15 * 60) }
+    var yearly by rememberSaveable { mutableStateOf(initial?.yearly == true || initial?.birthday == true) }
+    var offsets by rememberSaveable { mutableStateOf(initial?.offsets ?: listOf(0)) }
+    // 1.69.5: opakovanie – všetky polia cez rememberSaveable (M1), aby otočenie ani reštart procesu nezahodili výber
+    val initialRepeat = remember { Calendar.repeatForm(initial) }
+    var repeatKind by rememberSaveable { mutableStateOf(initialRepeat.kind) }
+    var repeatEvery by rememberSaveable { mutableIntStateOf(initialRepeat.every) }
+    var repeatUnit by rememberSaveable { mutableStateOf(initialRepeat.unit) }
+    var repeatDays by rememberSaveable { mutableStateOf(initialRepeat.weekdays.toList()) }
+    var untilOn by rememberSaveable { mutableStateOf(initialRepeat.until != null) }
+    var untilDate by rememberSaveable { mutableStateOf(initialRepeat.until ?: defaultDate.plusMonths(3)) }
+    var pickUntil by rememberSaveable { mutableStateOf(false) }
+    // 1.69.6: „Ďalšie možnosti“ zatvorené, otvorené len ak ich upravovaná udalosť používa; ponuka „Opakovať“
+    var repeatMore by rememberSaveable { mutableStateOf(Calendar.repeatAdvanced(initialRepeat)) }
+    var repeatMenu by rememberSaveable { mutableStateOf(false) }
+    fun repeatForm() = Calendar.RepeatForm(repeatKind, repeatEvery, repeatUnit, repeatDays, if (untilOn) untilDate else null)
+    var remindMin by rememberSaveable { mutableStateOf(if (initial != null) initial.remindMin else 60) }
     val initialSel = remember {
         if (initial == null) Calendar.AudienceSel(all = true, ids = emptySet())
         else Calendar.decodeAudience(initial, people)
     }
-    var allAudience by remember { mutableStateOf(initialSel.all) }
-    var selectedIds by remember { mutableStateOf(initialSel.ids) }
-    var legacyPartner by remember { mutableStateOf(initialSel.legacyPartner) }
-    var color by remember { mutableStateOf(initial?.color?.ifBlank { "amber" } ?: "amber") }
-    var nameError by remember { mutableStateOf(false) }
+    var allAudience by rememberSaveable { mutableStateOf(initialSel.all) }
+    var selectedIds by rememberSaveable { mutableStateOf(initialSel.ids) }
+    var legacyPartner by rememberSaveable { mutableStateOf(initialSel.legacyPartner) }
+    var color by rememberSaveable { mutableStateOf(initial?.color?.ifBlank { "amber" } ?: "amber") }
+    var nameError by rememberSaveable { mutableStateOf(false) }
     val nameFocus = remember { FocusRequester() }
-    var pickDate by remember { mutableStateOf(false) }
-    var pickMeniny by remember { mutableStateOf(false) }
-    var pickStart by remember { mutableStateOf(false) }
-    var pickEnd by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var pickDate by rememberSaveable { mutableStateOf(false) }
+    var pickMeniny by rememberSaveable { mutableStateOf(false) }
+    var pickStart by rememberSaveable { mutableStateOf(false) }
+    var pickEnd by rememberSaveable { mutableStateOf(false) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     fun draft() = Calendar.EventDraft(
         name = name,
         birthday = birthday,
@@ -555,6 +596,7 @@ private fun EventFormScreen(
         selectedIds = selectedIds,
         legacyPartner = legacyPartner,
         existingOwnerId = initial?.ownerId,
+        repeat = if (birthday) null else repeatForm(),
     )
 
     fun trySave() {
@@ -568,6 +610,10 @@ private fun EventFormScreen(
             d, myId, people, System.currentTimeMillis(),
             initial?.id ?: UUID.randomUUID().toString(),
         )
+        if (!EventsStore.canSave(context, item.id)) {
+            android.widget.Toast.makeText(context, EventsStore.FULL_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         EventsStore.save(context, item)
         onSaved()
     }
@@ -591,23 +637,12 @@ private fun EventFormScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (initial?.isMeniny != true) {
-                Segmented(
-                    options = listOf("Udalosť" to null, "Narodeniny" to null),
-                    selected = if (birthday) 1 else 0,
-                    onSelect = {
-                        birthday = it == 1
-                        if (birthday) {
-                            allDay = true
-                            yearly = true
-                        }
-                    },
-                )
-            }
             DomovTextField(
                 value = name,
                 onValueChange = {
@@ -622,12 +657,58 @@ private fun EventFormScreen(
                 } else null,
                 label = { Text(if (birthday) "Meno" else "Názov") },
             )
+            // 1.69.7: typ hneď pod názvom, rovnaký kompaktný riadok ako „Opakovať“
+            Box {
+                DialogPickRow(
+                    icon = Sym.tune,
+                    caption = "Typ",
+                    value = Calendar.typeLabel(initial, eventType),
+                    onClick = { if (!typeLocked) typeMenu = true },
+                )
+                DomovMenu(expanded = typeMenu, onDismiss = { typeMenu = false }) {
+                    Calendar.EventType.values().forEach { t ->
+                        DomovMenuItem(
+                            text = t.label,
+                            icon = if (eventType == t && initial?.isMeniny != true) Sym.check else null,
+                            onClick = {
+                                eventType = t
+                                typeMenu = false
+                                if (t == Calendar.EventType.BIRTHDAY) {
+                                    allDay = true
+                                    yearly = true
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            Calendar.typeLockNote(initial)?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
             DialogPickRow(
                 icon = Sym.calendarToday,
-                caption = if (birthday) "Dátum narodenia" else "Dátum",
-                value = Events.dateText(date, weekday = true, year = !yearly || yearKnown),
+                // 1.69.6: pri opakovaní „Od“ (prvý deň); „Každý rok“ ostáva „Dátum“ (bez roka, ako doteraz)
+                caption = if (birthday) "Dátum narodenia" else if (repeatKind == Calendar.RepeatKind.NONE || repeatKind == Calendar.RepeatKind.YEAR) "Dátum" else "Od",
+                value = Events.dateText(shownDate(), weekday = true, year = if (birthday) yearKnown else repeatKind != Calendar.RepeatKind.YEAR),
                 onClick = { pickDate = true },
             )
+            if (!birthday) {
+                RepeatSection(
+                    form = repeatForm(),
+                    start = date,
+                    sameDayReminder = if (allDay) 0 in offsets else remindMin in 0..59,
+                    menuOpen = repeatMenu,
+                    onMenu = { repeatMenu = it },
+                    more = repeatMore,
+                    onMore = { repeatMore = it },
+                    onKind = { repeatKind = it; repeatMenu = false },
+                    onEvery = { repeatEvery = it.coerceIn(1, Repeat.MAX_EVERY) },
+                    onUnit = { repeatUnit = it },
+                    onDays = { repeatDays = it },
+                    onUntilOn = { untilOn = it; if (it && untilDate.isBefore(date)) untilDate = date.plusMonths(3) },
+                    onPickUntil = { pickUntil = true },
+                )
+            }
             if (birthday) {
                 CheckRow(title = "Rok narodenia je známy", checked = yearKnown, onChange = { yearKnown = it })
             } else {
@@ -636,7 +717,6 @@ private fun EventFormScreen(
                     DialogPickRow(icon = Sym.schedule, caption = "Začiatok", value = Events.clockMinutes(startMin), onClick = { pickStart = true })
                     DialogPickRow(icon = Sym.schedule, caption = "Koniec", value = Events.clockMinutes(endMin), onClick = { pickEnd = true })
                 }
-                CheckRow(title = "Opakovanie", caption = Calendar.repeatLabel(yearly, false), checked = yearly, onChange = { yearly = it })
             }
             if (birthday) {
                 CheckRow(title = "Pridať aj meniny", checked = meninyOn, onChange = { on ->
@@ -657,8 +737,9 @@ private fun EventFormScreen(
                     )
                 }
             }
+            val repeating = birthday || repeatKind != Calendar.RepeatKind.NONE
             if (allDay || birthday) {
-                Text("Pripomienka", style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                Text(Calendar.remindTitle(repeating), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
                 val choices = listOf(0, 1, 3, 7, 14)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -667,7 +748,7 @@ private fun EventFormScreen(
                 ) {
                     choices.forEach { off ->
                         DomovChip(
-                            label = Events.offsetLabel(off),
+                            label = Calendar.offsetChip(off),
                             selected = off in offsets,
                             onClick = {
                                 offsets = if (off in offsets) offsets - off else offsets + off
@@ -677,7 +758,7 @@ private fun EventFormScreen(
                 }
                 if (offsets.isEmpty()) Text("Bez pripomienky", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             } else {
-                Text("Pripomienka", style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                Text(Calendar.remindTitle(repeating), style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
                 val choices = listOf(-1 to "Bez pripomienky", 0 to "V čase začiatku", 10 to "10 min. vopred", 60 to "1 hodinu vopred", 1440 to "1 deň vopred")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -767,7 +848,7 @@ private fun EventFormScreen(
         WheelDateDialog(
             title = if (birthday) "Dátum narodenia" else "Dátum",
             withYear = !birthday || yearKnown || !yearly,
-            initial = date,
+            initial = shownDate(),
             yearRange = 1900..(LocalDate.now().year + 10),
             minDate = null,
             maxDate = null,
@@ -775,6 +856,20 @@ private fun EventFormScreen(
             hint = null,
             onConfirm = { date = it; if (birthday && yearKnown) birthYear = it.year; pickDate = false },
             onDismiss = { pickDate = false },
+        )
+    }
+    if (pickUntil) {
+        WheelDateDialog(
+            title = "Opakovať do",
+            withYear = true,
+            initial = if (untilDate.isBefore(date)) date else untilDate,
+            yearRange = date.year..(LocalDate.now().year + 30),
+            minDate = date,
+            maxDate = null,
+            preview = { Events.dateText(it, weekday = true, year = true) },
+            hint = null,
+            onConfirm = { untilDate = it; pickUntil = false },
+            onDismiss = { pickUntil = false },
         )
     }
     if (pickMeniny) {
@@ -818,7 +913,7 @@ private fun EventFormScreen(
             onDismissRequest = { confirmDelete = false },
             icon = { Icon(Sym.delete, null) },
             title = { Text("Odstrániť udalosť?") },
-            text = { Text("„${initial.name}“ sa odstráni z kalendára na oboch telefónoch domácnosti.") },
+            text = { Text("„${initial.name}“ sa odstráni z kalendára na všetkých telefónoch domácnosti.") },
             confirmButton = {
                 DialogPrimaryButton(onClick = {
                     EventsStore.delete(context, initial.id)
@@ -828,5 +923,108 @@ private fun EventFormScreen(
             },
             dismissButton = { DialogTextButton(onClick = { confirmDelete = false }) { Text("Zrušiť") } },
         )
+    }
+}
+
+
+/**
+ * Opakovanie udalosti (1.69.6, zjednodušené): jeden riadok „Opakovať“ s ponukou Nie / Každý deň / Každý týždeň /
+ * Každý mesiac / Každý rok / Každých N dní (− N + len pri tejto voľbe), krátky súhrn a zatvorené „Ďalšie možnosti“
+ * (dni v týždni, jednotka pri N, „Opakovať do“, poznámka o starších telefónoch). Týždeň bez vybraných dní = deň „Od“.
+ * Stav drží volajúci (rememberSaveable); ukladá sa rovnaké pravidlo ako v 1.69.5.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RepeatSection(
+    form: Calendar.RepeatForm,
+    start: LocalDate,
+    sameDayReminder: Boolean,
+    menuOpen: Boolean,
+    onMenu: (Boolean) -> Unit,
+    more: Boolean,
+    onMore: (Boolean) -> Unit,
+    onKind: (Calendar.RepeatKind) -> Unit,
+    onEvery: (Int) -> Unit,
+    onUnit: (RepeatUnit) -> Unit,
+    onDays: (List<Int>) -> Unit,
+    onUntilOn: (Boolean) -> Unit,
+    onPickUntil: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Box {
+        DialogPickRow(
+            icon = Sym.sync,
+            caption = "Opakovať",
+            value = Calendar.repeatOptionLabel(form.kind, form.every, form.unit),
+            onClick = { onMenu(true) },
+        )
+        DomovMenu(expanded = menuOpen, onDismiss = { onMenu(false) }) {
+            Calendar.RepeatKind.values().forEach { k ->
+                DomovMenuItem(
+                    text = if (k == Calendar.RepeatKind.CUSTOM) "Každých N " + Calendar.unitWord(form.unit, 5) else k.label,
+                    icon = if (form.kind == k) Sym.check else null,
+                    onClick = { onKind(k) },
+                )
+            }
+        }
+    }
+    if (form.kind == Calendar.RepeatKind.NONE) return
+    if (form.kind == Calendar.RepeatKind.CUSTOM) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val n = form.every
+            Text(Calendar.everyPrefix(n), style = MaterialTheme.typography.bodyLarge)
+            IconButton(onClick = { onEvery(n - 1) }, enabled = n > 1) { Icon(Sym.remove, contentDescription = "Menej") }
+            Text("$n", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            IconButton(onClick = { onEvery(n + 1) }, enabled = n < Repeat.MAX_EVERY) { Icon(Sym.add, contentDescription = "Viac") }
+            Text(Calendar.unitWord(form.unit, n), style = MaterialTheme.typography.bodyLarge)
+        }
+    }
+    Calendar.repeatSummary(form, start, sameDayReminder)?.let {
+        Text(it, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onMore(!more) }.padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Ďalšie možnosti", style = MaterialTheme.typography.labelLarge, color = scheme.primary, modifier = Modifier.weight(1f))
+        Icon(
+            Sym.chevronRight, contentDescription = if (more) "Zavrieť" else "Otvoriť", tint = scheme.primary,
+            modifier = Modifier.size(20.dp).rotate(if (more) 90f else 0f),
+        )
+    }
+    if (!more) return
+    if (form.kind == Calendar.RepeatKind.CUSTOM) {
+        Text("Jednotka", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            RepeatUnit.values().forEach { u -> DomovChip(label = Calendar.unitWord(u, form.every), selected = form.unit == u, onClick = { onUnit(u) }) }
+        }
+    }
+    if (Calendar.isWeekly(form)) {
+        Text("V tieto dni", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+        val days = form.weekdays.filter { it in 1..7 }.ifEmpty { listOf(start.dayOfWeek.value) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Calendar.WEEKDAYS.forEachIndexed { i, label ->
+                val d = i + 1
+                DomovChip(label = label, selected = d in days, onClick = {
+                    val next = if (d in days) days - d else days + d
+                    if (next.isNotEmpty()) onDays(next.sorted())
+                })
+            }
+        }
+    }
+    CheckRow(
+        title = "Opakovať do",
+        caption = if (form.until != null) null else "Bez konca",
+        checked = form.until != null,
+        onChange = onUntilOn,
+    )
+    if (form.until != null) {
+        DialogPickRow(icon = Sym.calendarToday, caption = "Posledný deň", value = Events.dateText(form.until, weekday = true, year = true), onClick = onPickUntil)
+    }
+    val rule = Calendar.repeatFrom(form, start)
+    if (rule != null && !Calendar.repeatYearly(form)) {
+        InfoHint("Telefóny so staršou verziou Domova (pred 1.69.5) ukážu túto udalosť len raz – v deň „Od“. Ak ju na takom telefóne niekto upraví, opakovanie sa stratí.")
+    } else if (rule != null) {
+        InfoHint("Telefóny so staršou verziou Domova (pred 1.69.5) ju ukážu každý rok (bez obmedzenia „do“ a intervalu).")
     }
 }

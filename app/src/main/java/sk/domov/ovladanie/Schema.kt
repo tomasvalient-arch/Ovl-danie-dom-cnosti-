@@ -172,6 +172,7 @@ object Schema {
         "add_ele", "temp_current", "humidity_current", "humidity_value", "fault", "work_state", "status",
         "percent_state", "battery", "battery_state", "battery_percentage", "countdown_left", "pm25", "co2_value",
         "voc_value", "ch2o_value", "electricity_left", "temp_current_f", "situation_set", "power_consumption",
+        "illuminance_value", "illuminance", "target_dis_closest", "target_distance", "dis_current", "human_presence",
         "total_ele", "phase_a", "phase_b", "phase_c", "remain_time", "doorcontact_state", "pir",
     )
 
@@ -268,6 +269,29 @@ object Schema {
         "lock" to "Zámok",
         "beep" to "Zvuk",
         "sound" to "Zvuk",
+        // radar prítomnosti (napr. vypínač so zabudovaným 6 m radarom) – kódy sa líšia podľa výrobcu
+        "presence_state" to "Prítomnosť",
+        "human_presence" to "Prítomnosť",
+        "sensitivity" to "Citlivosť radaru",
+        "radar_sensitivity" to "Citlivosť radaru",
+        "motion_sensitivity" to "Citlivosť na pohyb",
+        "presence_sensitivity" to "Citlivosť na prítomnosť",
+        "near_detection" to "Najmenšia vzdialenosť",
+        "far_detection" to "Dosah radaru",
+        "detection_distance" to "Dosah radaru",
+        "radar_range" to "Dosah radaru",
+        "maximum_range" to "Dosah radaru",
+        "minimum_range" to "Najmenšia vzdialenosť",
+        "presence_delay" to "Oneskorenie prítomnosti",
+        "none_delay" to "Oneskorenie „nikto“",
+        "fading_time" to "Oneskorenie „nikto“",
+        "presence_time" to "Doba prítomnosti",
+        "illuminance_value" to "Osvetlenie",
+        "illuminance" to "Osvetlenie",
+        "target_dis_closest" to "Vzdialenosť človeka",
+        "target_distance" to "Vzdialenosť človeka",
+        "dis_current" to "Vzdialenosť človeka",
+        "indicator" to "Kontrolka radaru",
     )
 
     // regulárne výrazy sa skompilujú raz (label/enumLabel sa volajú pri každom vykreslení zoznamov)
@@ -276,6 +300,11 @@ object Schema {
     private val RX_COUNTDOWN = Regex("^countdown_?(\\d+)$")
     private val RX_RELAY = Regex("^relay_status_?(\\d+)$")
     private val RX_SPACES = Regex("\\s+")
+    private val RX_LED = Regex("^switch_led_(\\d+)$")
+    private val RX_BRIGHT = Regex("^bright_value_(\\d+)$")
+    private val RX_BRIGHT_MIN = Regex("^bright(ness)?_min_(\\d+)$")
+    private val RX_BRIGHT_MAX = Regex("^bright(ness)?_max_(\\d+)$")
+    private val RX_LED_TYPE = Regex("^led_type_(\\d+)$")
     private val RX_LEVEL = Regex("^(level|gear|speed)_?(\\d+)$")
     private val RX_HOURS = Regex("^(\\d+)h$")
     private val RX_MINUTES = Regex("^(\\d+)min$")
@@ -285,6 +314,11 @@ object Schema {
         val c = code.trim().lowercase(Locale.ROOT)
         CODE_LABELS[c]?.let { return it }
         RX_SWITCH.find(c)?.let { return "Vypínač ${it.groupValues[1]}" }
+        RX_LED.find(c)?.let { return "Svetlo ${it.groupValues[1]}" }
+        RX_BRIGHT.find(c)?.let { return "Jas ${it.groupValues[1]}" }
+        RX_BRIGHT_MIN.find(c)?.let { return "Minimálny jas ${it.groupValues[2]}" }
+        RX_BRIGHT_MAX.find(c)?.let { return "Maximálny jas ${it.groupValues[2]}" }
+        RX_LED_TYPE.find(c)?.let { return "Typ žiarovky ${it.groupValues[1]}" }
         RX_USB.find(c)?.let { return "USB" + it.groupValues[1].let { n -> if (n.isEmpty()) "" else " $n" } }
         RX_COUNTDOWN.find(c)?.let { return "Odpočet ${it.groupValues[1]}" }
         RX_RELAY.find(c)?.let { return "Stav po výpadku ${it.groupValues[1]}" }
@@ -310,6 +344,7 @@ object Schema {
         "white" to "Biela", "colour" to "Farba", "color" to "Farba", "scene" to "Scéna", "music" to "Hudba",
         "standby" to "Pohotovosť", "working" to "Pracuje", "idle" to "Nečinné", "opening" to "Otvára sa",
         "closing" to "Zatvára sa", "fully_open" to "Otvorené", "fully_close" to "Zatvorené",
+        "presence" to "Prítomnosť", "led" to "LED", "incandescent" to "Klasická žiarovka", "halogen" to "Halogén",
         "celsius" to "°C", "fahrenheit" to "°F", "c" to "°C", "f" to "°F",
     )
 
@@ -326,7 +361,7 @@ object Schema {
     /** Hlavný vypínač podľa kódov (switch, switch_1, …), ak ho schéma pozná a hodnota je zapnuté/vypnuté. */
     fun powerDp(schema: Map<String, DpSchema>, values: Map<String, Any>): String? {
         if (schema.isEmpty()) return null
-        for (code in listOf("switch", "switch_on", "power", "switch_1", "switch_led", "led_switch")) {
+        for (code in listOf("switch", "switch_on", "power", "switch_1", "switch_led", "led_switch", "switch_led_1")) {
             val dp = dpOf(schema, code) ?: continue
             if (values[dp] is Boolean) return dp
         }

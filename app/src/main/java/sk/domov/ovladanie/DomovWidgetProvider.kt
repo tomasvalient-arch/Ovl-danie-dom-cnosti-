@@ -58,6 +58,10 @@ class DomovWidgetProvider : AppWidgetProvider() {
         const val EXTRA_WIDGET_ID = "widgetId"
 
 
+        /** Vypínač, ktorý widget prepína: vybraný okruh (viacnásobný vypínač), inak hlavný vypínač. */
+        private fun widgetPower(context: Context, widgetId: Int, device: Device, values: Map<String, Any>): String? =
+            WidgetPrefs.channelDp(context, widgetId)?.takeIf { values[it] is Boolean } ?: powerDpOf(device, values)
+
         private fun findDevice(context: Context, widgetId: Int): Device? {
             val deviceId = WidgetPrefs.deviceId(context, widgetId) ?: return null
             return DeviceStore(context).load().find { it.id == deviceId }
@@ -71,7 +75,7 @@ class DomovWidgetProvider : AppWidgetProvider() {
             val manager = AppWidgetManager.getInstance(context)
             val device = findDevice(context, widgetId)
             val values = if (device != null) StateCache.load(context, device.id) else null
-            val power = if (device != null && values != null) powerDpOf(device, values) else null
+            val power = if (device != null && values != null) widgetPower(context, widgetId, device, values) else null
             val on = !failed && power != null && values?.get(power) == true
             val isLight = values != null && Light.isLight(values)
 
@@ -85,7 +89,8 @@ class DomovWidgetProvider : AppWidgetProvider() {
             }
 
             val views = RemoteViews(context.packageName, R.layout.widget_tile)
-            views.setTextViewText(R.id.widget_title, device?.name ?: "Domov")
+            val channel = WidgetPrefs.channelLabel(context, widgetId)
+            views.setTextViewText(R.id.widget_title, device?.name?.let { n -> if (channel != null) "$n · $channel" else n } ?: "Domov")
             views.setTextViewText(R.id.widget_status, text)
             views.setImageViewResource(R.id.widget_icon, if (isLight) R.drawable.ic_bulb else R.drawable.ic_power)
             views.setInt(R.id.widget_root, "setBackgroundResource", if (on) R.drawable.widget_bg_on else R.drawable.widget_bg_off)
@@ -160,7 +165,7 @@ class DomovWidgetProvider : AppWidgetProvider() {
             render(context, widgetId, "…")
             try {
                 val before = DeviceClient.readState(network, device)
-                val power = powerDpOf(device, before) ?: throw IOException("Zariadenie nemá vypínač")
+                val power = widgetPower(context, widgetId, device, before) ?: throw IOException("Zariadenie nemá vypínač")
                 val target = before[power] != true
                 // fritéza, ktorá varí: najprv bezpečný Stop (štart/stop = false), hlavný vypínač sa vtedy nepoužije
                 val fryer = if (SafeOff.looksLikeFryer(device, before) && SafeOff.fryerRunning(before)) Fryer.detect(before) else null

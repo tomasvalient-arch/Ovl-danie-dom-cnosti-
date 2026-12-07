@@ -47,7 +47,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Rýchle pridanie do nákupu z widgetu (od 1.44): malé okno „Čo treba kúpiť?“ nad plochou, bez spúšťania celej appky.
- * Rovnaké pole, návrhy z histórie a „Často kupuješ“ ako na obrazovke Nákup. Po pridaní sa pole vyprázdni a ostane
+ * Rovnaké pole a návrhy z histórie ako na obrazovke Nákup. Po pridaní sa pole vyprázdni a ostane
  * otvorené na ďalšiu vec; zavrie sa tlačidlom Hotovo, Späť alebo ťuknutím mimo okna. Widgety sa prekreslia hneď.
  */
 class ShoppingQuickAddActivity : ComponentActivity() {
@@ -74,7 +74,6 @@ private fun QuickAddSheet(onClose: () -> Unit) {
     var last by rememberSaveable { mutableStateOf<String?>(null) }
     val targetItems = items.filter { it.list == target }
     val suggestions = ShoppingHistory.suggest(history, text, targetItems)
-    val chips = if (text.isBlank()) ShoppingHistory.due(history, targetItems, System.currentTimeMillis(), limit = 6) else emptyList()
 
     fun addName(name: String) {
         if (name.isBlank()) return
@@ -164,12 +163,6 @@ private fun QuickAddSheet(onClose: () -> Unit) {
                 }
                 if (suggestions.isNotEmpty()) {
                     ShoppingSuggestions(suggestions = suggestions, onPick = { submit(it.name) }, onForget = {
-                        ShoppingStore.forgetSuggestion(context, it.name)
-                        history = ShoppingStore.history(context)
-                    })
-                }
-                if (chips.isNotEmpty()) {
-                    ShoppingChips(chips = chips, onPick = { addName(it.name) }, onForget = {
                         ShoppingStore.forgetSuggestion(context, it.name)
                         history = ShoppingStore.history(context)
                     })

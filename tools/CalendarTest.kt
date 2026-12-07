@@ -1,4 +1,5 @@
 import sk.domov.ovladanie.Calendar
+import sk.domov.ovladanie.Calendar.EventType as EvType
 import sk.domov.ovladanie.EventItem
 import sk.domov.ovladanie.Events
 import sk.domov.ovladanie.Member
@@ -243,6 +244,35 @@ fun main() {
     val onlyHer = Calendar.buildEvent(draft(name = "Pre ňu", allAudience = false, selectedIds = setOf("her")), "me", two, 4L, "p")
     check("výber len Jana pri dvoch členoch ostáva partner (kompatibilita)", onlyHer.audience == "partner" && onlyHer.audienceIds.isEmpty())
     check("ja ju nevidím, ona áno", !Calendar.visibleTo(onlyHer, "me") && Calendar.visibleTo(onlyHer, "her"))
+
+    // ---- 1.69.7: typ vo formulári (Udalosť / Narodeniny), prechod typa, uloženie
+    check("voľby Typ", EvType.values().map { it.label } == listOf("Udalosť", "Narodeniny"))
+    check("nová udalosť: predvolene Udalosť", Calendar.eventType(null) == EvType.EVENT && Calendar.typeLabel(null) == "Udalosť" && !Calendar.typeLocked(null) && Calendar.typeLockNote(null) == null)
+    check("existujúca udalosť: typ Udalosť", Calendar.eventType(saved) == EvType.EVENT && !Calendar.typeLocked(saved))
+    check("existujúce narodeniny: typ Narodeniny", Calendar.eventType(born) == EvType.BIRTHDAY && Calendar.typeLabel(born) == "Narodeniny" && !Calendar.typeLocked(born))
+    val meninyPart = Events.parts(born.copy(meninyMonth = 6, meninyDay = 24, birthday = true, yearly = true)).last { it.isMeniny }
+    check("odvodené meniny: typ zamknutý, text Meniny", meninyPart.isMeniny && Calendar.typeLabel(meninyPart) == "Meniny" && Calendar.typeLocked(meninyPart) && Calendar.typeLockNote(meninyPart) != null)
+
+    val timedDraft = draft(name = "Jana", date = LocalDate.of(2026, 12, 1), allDay = false, startMin = 9 * 60, endMin = 10 * 60, remindMin = 60)
+    val toBday = Calendar.draftWithType(timedDraft, EvType.BIRTHDAY)
+    check("prepnúť na Narodeniny: názov a dátum ostanú, celý deň, každý rok",
+        toBday.name == "Jana" && toBday.date == timedDraft.date && toBday.birthday && toBday.allDay && toBday.yearly)
+    val savedBday = Calendar.buildEvent(toBday.copy(yearKnown = false, meninyOn = true, meninyMonth = 6, meninyDay = 24, offsets = listOf(0, 1)), "me", alone, 10L, "sw-b")
+    check("uloženie po prepnutí na Narodeniny", savedBday.birthday && savedBday.yearly && savedBday.year == 0 && savedBday.repeat == null && savedBday.startMin < 0 && Events.hasMeniny(savedBday) && savedBday.month == 12 && savedBday.day == 1)
+    check("JSON po prepnutí typa ostáva starý formát (b, mm, md, bez nového poľa)", run {
+        val o = org.json.JSONArray(Events.toJson(listOf(savedBday))).getJSONObject(0)
+        o.getBoolean("b") && o.getInt("mm") == 6 && o.getInt("md") == 24 && !o.has("t") && !o.has("typ") && Events.fromJson(Events.toJson(listOf(savedBday)))[0].birthday
+    })
+
+    val fromBday = Calendar.draftWithType(
+        draft(name = "Jana", birthday = true, yearKnown = true, birthYear = 1996, date = LocalDate.of(1996, 3, 15), allDay = true, meninyOn = true, meninyMonth = 6, meninyDay = 24),
+        EvType.EVENT,
+    )
+    check("prepnúť na Udalosť: názov a dátum ostanú, už nie narodeniny",
+        fromBday.name == "Jana" && fromBday.date == LocalDate.of(1996, 3, 15) && !fromBday.birthday)
+    val savedEvent = Calendar.buildEvent(fromBday.copy(allDay = true, offsets = listOf(0)), "me", alone, 11L, "sw-e")
+    check("uloženie po prepnutí na Udalosť: bez narodenín a menín, dátum ostane",
+        !savedEvent.birthday && !Events.hasMeniny(savedEvent) && savedEvent.year == 1996 && savedEvent.month == 3 && savedEvent.day == 15)
 
     println("CalendarTest OK")
 }

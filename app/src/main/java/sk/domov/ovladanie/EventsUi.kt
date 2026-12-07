@@ -46,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -207,15 +208,19 @@ internal fun EventsScreen(onBack: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     var events by remember { mutableStateOf(EventsStore.visible(context)) }
     var timeMin by remember { mutableIntStateOf(EventsStore.time(context)) }
-    var editing by remember { mutableStateOf<EventItem?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    var pickTime by remember { mutableStateOf(false) }
+    var editing by rememberSaveable(stateSaver = Saveables.event) { mutableStateOf<EventItem?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
+    var pickTime by rememberSaveable { mutableStateOf(false) }
     var allowed by remember { mutableStateOf(notificationsOn(context)) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = notificationsOn(context) }
     val today = LocalDate.now()
     val groups = Events.groups(events, today)
 
     fun saved(e: EventItem) {
+        if (!EventsStore.canSave(context, e.id)) {
+            android.widget.Toast.makeText(context, EventsStore.FULL_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         EventsStore.save(context, e)
         events = EventsStore.visible(context)
         adding = false
@@ -412,24 +417,24 @@ private fun EventDialog(initial: EventItem?, onSave: (EventItem) -> Unit, onDele
     val scheme = MaterialTheme.colorScheme
     val today = remember { LocalDate.now() }
     val timeOfDay = remember { EventsStore.timeOfDay(context) }
-    var birthday by remember { mutableStateOf(initial?.birthday ?: false) }
-    var name by remember { mutableStateOf(initial?.name ?: "") }
-    var month by remember { mutableIntStateOf(initial?.month ?: today.monthValue) }
-    var day by remember { mutableIntStateOf(initial?.day ?: today.dayOfMonth) }
-    var eventYear by remember {
+    var birthday by rememberSaveable { mutableStateOf(initial?.birthday ?: false) }
+    var name by rememberSaveable { mutableStateOf(initial?.name ?: "") }
+    var month by rememberSaveable { mutableIntStateOf(initial?.month ?: today.monthValue) }
+    var day by rememberSaveable { mutableIntStateOf(initial?.day ?: today.dayOfMonth) }
+    var eventYear by rememberSaveable {
         mutableIntStateOf(if (initial != null && !initial.birthday && !initial.yearly && initial.year > 0) initial.year else today.year)
     }
-    var birthYear by remember { mutableStateOf(initial?.takeIf { it.birthday && it.year > 0 }?.year) }
-    var knowsYear by remember { mutableStateOf(initial != null && initial.birthday && initial.year > 0) }
-    var yearly by remember { mutableStateOf(initial?.yearly ?: false) }
-    var meninyOn by remember { mutableStateOf(initial != null && Events.hasMeniny(initial)) }
-    var meninyMonth by remember { mutableIntStateOf(if (initial != null && Events.hasMeniny(initial)) initial.meninyMonth else 0) }
-    var meninyDay by remember { mutableIntStateOf(if (initial != null && Events.hasMeniny(initial)) initial.meninyDay else 0) }
-    var offsets by remember { mutableStateOf(initial?.offsets?.filter { it in Events.PRESETS }?.toSet() ?: setOf(7, 0)) }
-    var custom by remember { mutableStateOf(initial?.offsets?.firstOrNull { it !in Events.PRESETS }?.toString() ?: "") }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var birthYear by rememberSaveable { mutableStateOf(initial?.takeIf { it.birthday && it.year > 0 }?.year) }
+    var knowsYear by rememberSaveable { mutableStateOf(initial != null && initial.birthday && initial.year > 0) }
+    var yearly by rememberSaveable { mutableStateOf(initial?.yearly ?: false) }
+    var meninyOn by rememberSaveable { mutableStateOf(initial != null && Events.hasMeniny(initial)) }
+    var meninyMonth by rememberSaveable { mutableIntStateOf(if (initial != null && Events.hasMeniny(initial)) initial.meninyMonth else 0) }
+    var meninyDay by rememberSaveable { mutableIntStateOf(if (initial != null && Events.hasMeniny(initial)) initial.meninyDay else 0) }
+    var offsets by rememberSaveable { mutableStateOf(initial?.offsets?.filter { it in Events.PRESETS }?.toSet() ?: setOf(7, 0)) }
+    var custom by rememberSaveable { mutableStateOf(initial?.offsets?.firstOrNull { it !in Events.PRESETS }?.toString() ?: "") }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     // ktorý výber dátumu je otvorený: 0 žiadny, 1 hlavný dátum, 2 meniny
-    var picking by remember { mutableIntStateOf(0) }
+    var picking by rememberSaveable { mutableIntStateOf(0) }
 
     val oneTime = !birthday && !yearly
     val birthWithYear = birthday && knowsYear

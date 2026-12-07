@@ -60,9 +60,21 @@ object MealPromptAlarm {
         runCatching { notify(c, pending) }
     }
 
-    /** Odpoveď z tlačidla v oznámení pre všetky jedlá, ktoré teraz čakajú. */
+    private const val PREFS = "domov_meal_prompt"
+    private const val KEY_SHOWN = "shown"
+    /** Koľko jedál sa vymenuje v oznámení – a len na tie sa vzťahujú tlačidlá Áno / Nie. */
+    private const val MAX_SHOWN = 6
+
+    private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * Odpoveď z tlačidla v oznámení: len pre jedlá, ktoré oznámenie naozaj ukázalo (a ešte čakajú). Do 1.68.2 sa
+     * zoznam počítal znova pri ťuknutí, takže „Áno, všetko“ označilo aj neukázané jedlá alebo tie, čo pribudli neskôr.
+     */
     fun answer(c: Context, yes: Boolean) {
-        val pending = runCatching { MealsStore.pendingCooked(c) }.getOrDefault(emptyList())
+        val shown = prefs(c).getString(KEY_SHOWN, null).orEmpty().split(',').filter { it.isNotBlank() }.toSet()
+        prefs(c).edit().remove(KEY_SHOWN).apply()
+        val pending = runCatching { MealsStore.pendingCooked(c) }.getOrDefault(emptyList()).filter { it.id in shown }
         for (m in pending) {
             runCatching { if (yes) MealsStore.markCooked(c, m) else MealsStore.skipMeal(c, m) }
         }
@@ -88,12 +100,17 @@ object MealPromptAlarm {
         )
         val recipes = MealsStore.liveRecipes(c).associateBy { it.id }
         val today = LocalDate.now()
-        val lines = pending.take(6).map { m ->
+        val shownMeals = pending.take(MAX_SHOWN)
+        prefs(c).edit().putString(KEY_SHOWN, shownMeals.joinToString(",") { it.id }).apply()
+        val lines = shownMeals.map { m ->
             "${dayWord(m.date, today)} · ${m.slot.title.lowercase()}: ${m.title.ifBlank { recipes[m.recipeId]?.name.orEmpty() }}"
         }
-        val title = if (pending.size == 1) "Varili ste ${lines.first().substringAfter(": ")}?" else "Varili ste podľa jedálnička?"
+        val title = if (shownMeals.size == 1) "Varili ste ${lines.first().substringAfter(": ")}?" else "Varili ste podľa jedálnička?"
+        val more = pending.size - shownMeals.size
+        val bigText = lines.joinToString("\n") + if (more > 0) "\n+ ďalšie ($more) – odpovedz v Jedálničku" else ""
         val open = PendingIntent.getActivity(
             c, 7411, Intent(c, MainActivity::class.java)
+                .setData(MainActivity.openUri("meals"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra(MainActivity.EXTRA_PAGE, "meals"),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -106,12 +123,12 @@ object MealPromptAlarm {
             .setSmallIcon(R.drawable.ic_meal)
             .setContentTitle(title)
             .setContentText(lines.joinToString(" · "))
-            .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(open)
-            .addAction(0, if (pending.size == 1) "Áno" else "Áno, všetko", action(7412, ACTION_YES))
-            .addAction(0, if (pending.size == 1) "Nie" else "Nie, nič", action(7413, ACTION_NO))
+            .addAction(0, if (shownMeals.size == 1) "Áno" else if (more > 0) "Áno, tieto" else "Áno, všetko", action(7412, ACTION_YES))
+            .addAction(0, if (shownMeals.size == 1) "Nie" else if (more > 0) "Nie, tieto nie" else "Nie, nič", action(7413, ACTION_NO))
             .build()
         try {
             nm.notify(NOTIFICATION_ID, n)
@@ -124,9 +141,10 @@ object MealPromptAlarm {
 class MealPromptReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            MealPromptAlarm.ACTION_ALARM -> MealPromptAlarm.fire(context)
-            MealPromptAlarm.ACTION_YES -> MealPromptAlarm.answer(context, true)
-            MealPromptAlarm.ACTION_NO -> MealPromptAlarm.answer(context, false)
+            // jedlá a špajza (JSON z úložiska) sa čítajú a zapisujú na pozadí (M12); goAsync drží proces do konca
+            MealPromptAlarm.ACTION_ALARM -> { val app = context.applicationContext; Bg.receiver(goAsync()) { MealPromptAlarm.fire(app) } }
+            MealPromptAlarm.ACTION_YES -> { val app = context.applicationContext; Bg.receiver(goAsync()) { MealPromptAlarm.answer(app, true) } }
+            MealPromptAlarm.ACTION_NO -> { val app = context.applicationContext; Bg.receiver(goAsync()) { MealPromptAlarm.answer(app, false) } }
             else -> runCatching { MealPromptAlarm.schedule(context) }
         }
     }

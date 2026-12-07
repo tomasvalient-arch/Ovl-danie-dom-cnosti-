@@ -80,7 +80,7 @@ object FryerNotify {
     fun safetyId(id: String) = base(id) + 2
 
     private fun openApp(context: Context, id: String): PendingIntent = PendingIntent.getActivity(
-        context, base(id), Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        context, base(id), Intent(context, MainActivity::class.java).setData(MainActivity.openUri("fryer", id)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -171,11 +171,12 @@ object FryerMonitor {
     fun nobodyHome(context: Context): Boolean? = runCatching {
         val cfg = PresenceStore.config(context)
         val st = PresenceStore.status(context)
-        val others = if (st.state == PresenceState.AWAY) {
-            HouseDecision.stayingHome(HouseholdStore.members(context), HouseholdStore.phoneId(context), st.since, cfg.memberWindowMs)
-        } else {
-            emptyList()
-        }
+        if (st.state != PresenceState.AWAY) return@runCatching FryerWatch.nobodyHome(st.state, emptyList(), cfg.enabled && cfg.home != null)
+        // 1.69.14: počíta sa aj „doma“ cez internet. Keď o niekom nevieme, bezpečnostné upozornenie ostáva ako doteraz
+        // (radšej upozorniť na varenie bez dozoru navyše, než ho vynechať).
+        val view = HousePresence.departure(HouseholdStore.members(context), HouseholdStore.netPresence(context), HouseholdStore.phoneId(context),
+            st.since, cfg.memberWindowMs, System.currentTimeMillis())
+        val others = view.stay.map { Member(it.id, it.name, it.at) }
         FryerWatch.nobodyHome(st.state, others, cfg.enabled && cfg.home != null)
     }.getOrNull()
 
@@ -222,8 +223,12 @@ object FryerMonitor {
                 }
                 FryerEvent.AwayRunning -> {
                     val how = if (CloudStore(context).load()?.isComplete == true) "Stop ju zastaví cez Tuya cloud." else "Stop funguje len cez domácu WiFi (Tuya cloud nie je nastavený)."
-                    FryerNotify.safety(context, d, "POZOR: fritéza varí a nikto nie je doma", "${d.name} práve varí. $how", stop = true)
-                    PresenceStore.log(context, "${d.name}: fritéza varí, kým nikto nie je doma – upozornenie.")
+                    // 1.69.14: netvrdiť „nikto nie je doma“ – vieme len, že nie si doma ty a z domu sa nikto neozval.
+                    // 1.69.15: po 12 h mimo domu sa o ostatných členoch nič netvrdí vôbec (upozornenie sa posiela rovnako)
+                    val hidden = PresenceStore.othersHidden(context)
+                    FryerNotify.safety(context, d, "POZOR: fritéza varí a nie si doma",
+                        "${d.name} práve varí" + (if (hidden) "" else " a z domu sa nikto neozval") + ". $how", stop = true)
+                    PresenceStore.log(context, "${d.name}: fritéza varí, kým nie si doma" + (if (hidden) "" else " a z domu sa nikto neozval") + " – upozornenie.")
                 }
                 FryerEvent.Started, FryerEvent.Stopped -> {}
             }

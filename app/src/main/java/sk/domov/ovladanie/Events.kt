@@ -46,7 +46,96 @@ data class EventItem(
     val deviceId: String = "",
     /** Konkrétni členovia (id telefónov). Platí pri audience = members, alebo ako doplnok. */
     val audienceIds: List<String> = emptyList(),
+    /**
+     * Opakovanie (1.69.5): denne / týždenne (aj vybrané dni) / mesačne / ročne, každých N, voliteľne do dátumu.
+     * null = správanie ako doteraz ([yearly] alebo jednorazová). Pri opakovaní je [year]/[month]/[day] prvý výskyt.
+     * Starší telefón pole nepozná: ročné opakovanie vidí ako „každý rok“, ostatné ako jednorazovú udalosť v deň začiatku.
+     */
+    val repeat: Repeat? = null,
 )
+
+enum class RepeatUnit(val code: String) {
+    DAY("d"), WEEK("w"), MONTH("m"), YEAR("y");
+
+    companion object {
+        fun of(code: String?): RepeatUnit? = values().firstOrNull { it.code == code }
+    }
+}
+
+/** Pravidlo opakovania; [weekdays] 1 = pondelok … 7 = nedeľa (len pri týždni, prázdne = deň začiatku). */
+data class Repeat(val unit: RepeatUnit, val every: Int = 1, val weekdays: List<Int> = emptyList(), val until: LocalDate? = null) {
+    companion object {
+        const val MAX_EVERY = 99
+    }
+}
+
+/**
+ * Výpočet výskytov opakovanej udalosti (bez Androidu). Všetko v dátumoch (LocalDate) – zmena času (DST) dátumy
+ * neovplyvní; čas pripomienky sa skladá až z dátumu výskytu a miestneho času.
+ * Mesačne na 31. → posledný deň kratšieho mesiaca (vždy od pôvodného dňa, takže 31. 1. → 28. 2. → 31. 3.);
+ * ročne na 29. 2. → 28. 2. v nepriestupnom roku (ako doteraz pri „každý rok“).
+ */
+object Recur {
+    private fun weekStart(d: LocalDate): LocalDate = d.minusDays((d.dayOfWeek.value - 1).toLong())
+
+    fun days(r: Repeat, start: LocalDate): Set<Int> =
+        r.weekdays.filter { it in 1..7 }.toSet().ifEmpty { setOf(start.dayOfWeek.value) }
+
+    private fun every(r: Repeat) = r.every.coerceIn(1, Repeat.MAX_EVERY)
+
+    /** Pripadá výskyt na [date]? */
+    fun occursOn(start: LocalDate, r: Repeat, date: LocalDate): Boolean {
+        if (date.isBefore(start)) return false
+        if (r.until != null && date.isAfter(r.until)) return false
+        val n = every(r).toLong()
+        return when (r.unit) {
+            RepeatUnit.DAY -> ChronoUnit.DAYS.between(start, date) % n == 0L
+            RepeatUnit.WEEK -> date.dayOfWeek.value in days(r, start) &&
+                ChronoUnit.WEEKS.between(weekStart(start), weekStart(date)) % n == 0L
+            RepeatUnit.MONTH -> {
+                val m = ChronoUnit.MONTHS.between(YearMonth.from(start), YearMonth.from(date))
+                m % n == 0L && Events.safeDate(date.year, date.monthValue, start.dayOfMonth) == date
+            }
+            RepeatUnit.YEAR -> (date.year - start.year) % n == 0L &&
+                Events.safeDate(date.year, start.monthValue, start.dayOfMonth) == date
+        }
+    }
+
+    /** Prvý výskyt v deň [from] alebo neskôr; null = už žiadny (po dátume „do“). */
+    fun next(start: LocalDate, r: Repeat, from: LocalDate): LocalDate? {
+        val f = if (from.isBefore(start)) start else from
+        val n = every(r).toLong()
+        val cand: LocalDate? = when (r.unit) {
+            RepeatUnit.DAY -> {
+                val k = (ChronoUnit.DAYS.between(start, f) + n - 1) / n
+                start.plusDays(k * n)
+            }
+            RepeatUnit.WEEK -> {
+                var d = f
+                var found: LocalDate? = null
+                for (i in 0 until 7 * n.toInt()) {
+                    if (occursOn(start, r.copy(until = null), d)) { found = d; break }
+                    d = d.plusDays(1)
+                }
+                found
+            }
+            RepeatUnit.MONTH -> {
+                val base = YearMonth.from(start)
+                var k = ChronoUnit.MONTHS.between(base, YearMonth.from(f)) / n
+                var c = base.plusMonths(k * n).let { Events.safeDate(it.year, it.monthValue, start.dayOfMonth) }
+                while (c.isBefore(f)) { k++; c = base.plusMonths(k * n).let { Events.safeDate(it.year, it.monthValue, start.dayOfMonth) } }
+                c
+            }
+            RepeatUnit.YEAR -> {
+                var k = (f.year - start.year) / n
+                var c = Events.safeDate((start.year + k * n).toInt(), start.monthValue, start.dayOfMonth)
+                while (c.isBefore(f)) { k++; c = Events.safeDate((start.year + k * n).toInt(), start.monthValue, start.dayOfMonth) }
+                c
+            }
+        }
+        return cand?.takeIf { r.until == null || !it.isAfter(r.until) }
+    }
+}
 
 /** Upozornenie, ktoré je na rade: [offset] je najbližšie k udalosti, [keys] sú všetky upozornenia, ktoré sa tým vybavili. */
 data class EventDue(val event: EventItem, val occurrence: LocalDate, val offset: Int, val keys: List<String>)
@@ -85,14 +174,37 @@ object Events {
         return ym.atDay(day.coerceIn(1, ym.lengthOfMonth()))
     }
 
+    /** Opakovanie platí len pre obyčajnú udalosť (narodeniny a meniny sú vždy každý rok). */
+    fun rule(e: EventItem): Repeat? = e.repeat?.takeIf { !e.birthday && !e.isMeniny }
+
+    /** Opakuje sa udalosť (každý rok alebo podľa [EventItem.repeat])? */
+    fun repeats(e: EventItem): Boolean = e.yearly || rule(e) != null
+
+    /** Prvý výskyt opakovanej udalosti (uložený dátum s rokom). */
+    fun start(e: EventItem): LocalDate = safeDate(maxOf(e.year, 1), e.month, e.day)
+
     /** Najbližší výskyt od [today] (vrátane dneška); jednorazová udalosť, ktorá už prešla, nemá žiadny (null). */
     fun occurrence(e: EventItem, today: LocalDate): LocalDate? {
+        rule(e)?.let { return Recur.next(start(e), it, today) }
         if (e.yearly) {
             val thisYear = safeDate(today.year, e.month, e.day)
             return if (!thisYear.isBefore(today)) thisYear else safeDate(today.year + 1, e.month, e.day)
         }
         val d = safeDate(maxOf(e.year, 1), e.month, e.day)
         return if (!d.isBefore(today)) d else null
+    }
+
+    /** Výskyty v rozsahu [from]..[to] vrátane (najviac [max]); pre jednorazovú a ročnú udalosť 0 alebo 1–2. */
+    fun occurrencesBetween(e: EventItem, from: LocalDate, to: LocalDate, max: Int = 400): List<LocalDate> {
+        val out = ArrayList<LocalDate>()
+        var d = from
+        while (!d.isAfter(to) && out.size < max) {
+            val occ = occurrence(e, d) ?: break
+            if (occ.isAfter(to)) break
+            out += occ
+            d = occ.plusDays(1)
+        }
+        return out
     }
 
     fun daysUntil(e: EventItem, today: LocalDate): Int? =
@@ -105,6 +217,7 @@ object Events {
      */
     fun happensOn(e: EventItem, date: LocalDate): Boolean {
         if (e.deleted) return false
+        rule(e)?.let { return Recur.occursOn(start(e), it, date) }
         return if (e.yearly) safeDate(date.year, e.month, e.day) == date
         else safeDate(maxOf(e.year, 1), e.month, e.day) == date
     }
@@ -123,7 +236,7 @@ object Events {
         if (!hasMeniny(e)) return listOf(e)
         val m = e.copy(
             id = e.id + MENINY_SUFFIX, birthday = false, isMeniny = true, year = 0,
-            month = e.meninyMonth, day = e.meninyDay, yearly = true, meninyMonth = 0, meninyDay = 0,
+            month = e.meninyMonth, day = e.meninyDay, yearly = true, meninyMonth = 0, meninyDay = 0, repeat = null,
         )
         return listOf(e, m)
     }
@@ -195,18 +308,25 @@ object Events {
         val today = now.toLocalDate()
         val out = ArrayList<EventDue>()
         for (e in expand(events)) {
-            val occ = occurrence(e, today) ?: continue
+            val offs = dayOffsets(e).distinct()
+            if (offs.isEmpty()) continue
+            // opakovaná udalosť (napr. každý týždeň s „1 deň vopred“) môže mať v okne upozornení viac výskytov:
+            // pošle sa jedno upozornenie – na najbližší výskyt – a vybavia sa všetky, ktoré sú na rade
             val keys = ArrayList<String>()
+            var bestOcc: LocalDate? = null
             var best: Int? = null
-            for (off in dayOffsets(e).distinct()) {
-                val k = key(e, off, occ)
-                if (k in fired) continue
-                if (isDue(occ.minusDays(off.toLong()), now, time)) {
-                    keys += k
-                    if (best == null || off < best) best = off
+            for (occ in occurrencesBetween(e, today, today.plusDays(offs.max().toLong()))) {
+                for (off in offs) {
+                    val k = key(e, off, occ)
+                    if (k in fired) continue
+                    if (isDue(occ.minusDays(off.toLong()), now, time)) {
+                        keys += k
+                        if (bestOcc == null || occ.isBefore(bestOcc)) { bestOcc = occ; best = off }
+                        else if (occ == bestOcc && off < best!!) best = off
+                    }
                 }
             }
-            if (best != null) out += EventDue(e, occ, best, keys)
+            if (bestOcc != null && best != null) out += EventDue(e, bestOcc, best, keys)
         }
         return out
     }
@@ -217,10 +337,14 @@ object Events {
      */
     fun afterSave(fired: Set<String>, e: EventItem, now: LocalDateTime, time: LocalTime): Set<String> {
         val kept = dropKeys(fired, e.id).toMutableSet()
+        val today = now.toLocalDate()
         for (p in parts(e)) {
-            val occ = occurrence(p, now.toLocalDate()) ?: continue
-            for (off in dayOffsets(p).distinct()) {
-                if (isDue(occ.minusDays(off.toLong()), now, time)) kept += key(p, off, occ)
+            val offs = dayOffsets(p).distinct()
+            if (offs.isEmpty()) continue
+            for (occ in occurrencesBetween(p, today, today.plusDays(offs.max().toLong()))) {
+                for (off in offs) {
+                    if (isDue(occ.minusDays(off.toLong()), now, time)) kept += key(p, off, occ)
+                }
             }
         }
         return kept
@@ -363,8 +487,8 @@ object Events {
         val occ = occurrence(e, today)
         val parts = ArrayList<String>()
         if (occ != null) {
-            parts += dateText(occ, weekday = true, year = !e.yearly)
-            if (e.yearly) parts += "každý rok"
+            parts += dateText(occ, weekday = true, year = !repeats(e))
+            if (repeats(e)) parts += repeatText(e)
             val time = timeRange(e)
             if (time.isNotEmpty()) parts += time
             val a = age(e, occ)
@@ -374,6 +498,27 @@ object Events {
         }
         return parts.joinToString(" · ")
     }
+
+    private val WD_SHORT = listOf("po", "ut", "st", "št", "pi", "so", "ne")
+
+    /** „každý deň“, „každé 2 týždne (po, st)“, „každý mesiac do 30. júna 2027“, „každý rok“. */
+    fun repeatText(r: Repeat, start: LocalDate? = null): String {
+        val n = r.every.coerceIn(1, Repeat.MAX_EVERY)
+        val base = when (r.unit) {
+            RepeatUnit.DAY -> when { n == 1 -> "každý deň"; n in 2..4 -> "každé $n dni"; else -> "každých $n dní" }
+            RepeatUnit.WEEK -> when { n == 1 -> "každý týždeň"; n in 2..4 -> "každé $n týždne"; else -> "každých $n týždňov" }
+            RepeatUnit.MONTH -> when { n == 1 -> "každý mesiac"; n in 2..4 -> "každé $n mesiace"; else -> "každých $n mesiacov" }
+            RepeatUnit.YEAR -> when { n == 1 -> "každý rok"; n in 2..4 -> "každé $n roky"; else -> "každých $n rokov" }
+        }
+        val days = if (r.unit == RepeatUnit.WEEK) {
+            val wd = r.weekdays.filter { it in 1..7 }.distinct().sorted()
+            if (wd.isEmpty() || (start != null && wd == listOf(start.dayOfWeek.value))) "" else " (" + wd.joinToString(", ") { WD_SHORT[it - 1] } + ")"
+        } else ""
+        val until = r.until?.let { " do " + dateText(it, year = true) } ?: ""
+        return base + days + until
+    }
+
+    fun repeatText(e: EventItem): String = rule(e)?.let { repeatText(it, start(e)) } ?: if (e.yearly) "každý rok" else "neopakuje sa"
 
     fun notificationBody(e: EventItem, occ: LocalDate, today: LocalDate): String {
         val days = ChronoUnit.DAYS.between(today, occ).toInt()
@@ -497,6 +642,8 @@ object Events {
             if (it.deleted) o.put("x", true)
             if (it.remindMin >= 0) o.put("rm", it.remindMin)
             if (it.deviceId.isNotBlank()) o.put("dv", it.deviceId)
+            // 1.69.5: nové voliteľné pole; staršie telefóny ho ignorujú (r/y/m/d ostávajú čitateľné ako doteraz)
+            it.repeat?.let { r -> o.put("rp", repeatToJson(r)) }
             a.put(o)
         }
         return a.toString()
@@ -548,12 +695,32 @@ object Events {
                     remindMin = o.optInt("rm", -1),
                     deviceId = o.optString("dv"),
                     audienceIds = idsFrom(o.optJSONArray("ai")),
+                    repeat = if (birthday) null else repeatFromJson(o.optJSONObject("rp")),
                 )
             }
             out
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    fun repeatToJson(r: Repeat): JSONObject {
+        val o = JSONObject().put("u", r.unit.code)
+        if (r.every != 1) o.put("n", r.every.coerceIn(1, Repeat.MAX_EVERY))
+        val wd = r.weekdays.filter { it in 1..7 }.distinct().sorted()
+        if (r.unit == RepeatUnit.WEEK && wd.isNotEmpty()) o.put("wd", JSONArray(wd))
+        r.until?.let { o.put("to", it.toString()) }
+        return o
+    }
+
+    /** Chýbajúce, poškodené alebo neznáme opakovanie (napr. z budúcej verzie) = null → správanie ako doteraz. */
+    fun repeatFromJson(o: JSONObject?): Repeat? {
+        if (o == null) return null
+        val unit = RepeatUnit.of(o.optString("u")) ?: return null
+        val wd = ArrayList<Int>()
+        o.optJSONArray("wd")?.let { a -> for (i in 0 until a.length()) a.optInt(i, 0).takeIf { it in 1..7 && it !in wd }?.let { wd += it } }
+        val until = o.optString("to").takeIf { it.isNotBlank() }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        return Repeat(unit, o.optInt("n", 1).coerceIn(1, Repeat.MAX_EVERY), if (unit == RepeatUnit.WEEK) wd.sorted() else emptyList(), until)
     }
 
     fun firedToJson(fired: Set<String>): String = JSONArray(fired.toList()).toString()

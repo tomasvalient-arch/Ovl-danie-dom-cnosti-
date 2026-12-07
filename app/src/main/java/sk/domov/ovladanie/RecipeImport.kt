@@ -93,6 +93,10 @@ object RecipeImport {
         "hlavicka" to "hlávka", "hlavicky" to "hlávka", "hlavicku" to "hlávka", "hlaviciek" to "hlávka",
         "kusok" to "kúsok", "kusky" to "kúsok", "kuskov" to "kúsok", "kuska" to "kúsok", "kusku" to "kúsok",
         "salok" to "šálka",
+        // D3 (1.69.2): rovnako ako v editore receptu
+        "platok" to "plátok", "platky" to "plátok", "platkov" to "plátok", "platka" to "plátok",
+        "vrecko" to "vrecko", "vrecka" to "vrecko", "vreciek" to "vrecko", "vrecku" to "vrecko",
+        "vrecusko" to "vrecko", "vrecuska" to "vrecko", "vrecusok" to "vrecko",
     )
 
     /** Začiatky slov (po skloňovaní). Poradie je dôležité: lyžička (lyzick…, lyzici…) pred lyžicou (lyzic…). */
@@ -781,6 +785,10 @@ object RecipeImport {
         if (t.contains('\n') || t.contains(' ')) return null
         return if (t.startsWith("http://") || t.startsWith("https://")) t else null
     }
+
+    /** http:// → https:// (cleartext HTTP je v appke vypnutý, takže by stiahnutie vždy zlyhalo). */
+    fun secureUrl(url: String): String =
+        if (url.startsWith("http://", ignoreCase = true)) "https://" + url.substring(7) else url
 
     /** Recept zo stránky: JSON-LD blok schema.org/Recipe (názov, porcie, suroviny); null, ak ho stránka nemá. */
     fun fromHtml(html: String, known: List<Meals.Known> = emptyList()): Result? {

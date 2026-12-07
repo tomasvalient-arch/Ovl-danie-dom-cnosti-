@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,23 +95,23 @@ internal fun MealsScreen(onBack: () -> Unit, startPantry: Boolean = false) {
     var shop by remember { mutableStateOf(ShoppingStore.items(context)) }
     var people by remember { mutableStateOf(MealsStore.people(context)) }
     var syncText by remember { mutableStateOf(HouseSyncEngine.statusText(context)) }
-    var pantryOpen by remember { mutableStateOf(startPantry) }
+    var pantryOpen by rememberSaveable { mutableStateOf(startPantry) }
     var monday by remember { mutableStateOf(Meals.weekMonday(LocalDate.now())) }
     var openMeal by remember { mutableStateOf<Meals.Meal?>(null) }
-    var openRecipe by remember { mutableStateOf<Meals.Recipe?>(null) }
-    var editingRecipe by remember { mutableStateOf<Meals.Recipe?>(null) }
+    var openRecipe by rememberSaveable(stateSaver = Saveables.recipe) { mutableStateOf<Meals.Recipe?>(null) }
+    var editingRecipe by rememberSaveable(stateSaver = Saveables.recipe) { mutableStateOf<Meals.Recipe?>(null) }
     var pickFor by remember { mutableStateOf<Pair<LocalDate, Meals.Slot>?>(null) }
     var showFill by remember { mutableStateOf(false) }
     var fillForMeal by remember { mutableStateOf<Meals.Meal?>(null) }
-    var recipesOpen by remember { mutableStateOf(false) }
+    var recipesOpen by rememberSaveable { mutableStateOf(false) }
     var saveEditor by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pickRecipeId by remember { mutableStateOf<String?>(null) }
     var links by remember { mutableStateOf(MealsStore.links(context)) }
     var shopDay by remember { mutableStateOf(MealsStore.shopDay(context)) }
     var promptOn by remember { mutableStateOf(MealsStore.promptEnabled(context)) }
     var eaters by remember { mutableStateOf(MealsStore.usualEaters(context)) }
-    var importOpen by remember { mutableStateOf(false) }
-    var suggestOpen by remember { mutableStateOf(false) }
+    var importOpen by rememberSaveable { mutableStateOf(false) }
+    var suggestOpen by rememberSaveable { mutableStateOf(false) }
 
     fun reload() {
         recipes = MealsStore.liveRecipes(context)
@@ -895,11 +896,11 @@ private fun RecipeEditor(
     onDelete: (() -> Unit)? = null,
     onRegisterSave: ((() -> Unit)?) -> Unit = {},
 ) {
-    var name by remember { mutableStateOf(initial.name) }
-    var portions by remember { mutableIntStateOf(initial.portions.coerceAtLeast(1)) }
-    var ings by remember { mutableStateOf(initial.ingredients.ifEmpty { listOf(Meals.Ingredient("", 1.0, "ks")) }) }
-    var stepsText by remember { mutableStateOf(Meals.stepsToText(initial.steps)) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf(initial.name) }
+    var portions by rememberSaveable { mutableIntStateOf(initial.portions.coerceAtLeast(1)) }
+    var ings by rememberSaveable(stateSaver = ingredientsSaver) { mutableStateOf(initial.ingredients.ifEmpty { listOf(Meals.Ingredient("", 1.0, "ks")) }) }
+    var stepsText by rememberSaveable { mutableStateOf(Meals.stepsToText(initial.steps)) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
     fun cleanIngredients(): List<Meals.Ingredient> = ings.mapNotNull {
         val n = it.name.trim()
@@ -1060,8 +1061,8 @@ private fun PantryPage(
 ) {
     val scheme = MaterialTheme.colorScheme
     var filter by remember { mutableStateOf(0) }
-    var editing by remember { mutableStateOf<Meals.PantryItem?>(null) }
-    var adding by remember { mutableStateOf(false) }
+    var editing by rememberSaveable(stateSaver = Saveables.pantryItem) { mutableStateOf<Meals.PantryItem?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     val labels = listOf("Všetko", "Málo", "Končí", "Vždy doma")
     val shown = items.filter { item ->
         when (filter) {
@@ -1156,13 +1157,13 @@ private fun PantryEditDialog(
     onSave: (Meals.PantryItem) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var amount by remember { mutableStateOf(initial?.let { Meals.fmtNum(it.amount) } ?: "1") }
-    var unit by remember { mutableStateOf(initial?.unit ?: "ks") }
-    var always by remember { mutableStateOf(initial?.always == true) }
-    var expires by remember { mutableStateOf(initial?.expires) }
-    var pieceG by remember { mutableStateOf(initial?.pieceG?.takeIf { it > 0.0 }?.let { Meals.fmtNum(it) } ?: "") }
-    var pickExp by remember { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf(initial?.name.orEmpty()) }
+    var amount by rememberSaveable { mutableStateOf(initial?.let { Meals.fmtNum(it.amount) } ?: "1") }
+    var unit by rememberSaveable { mutableStateOf(initial?.unit ?: "ks") }
+    var always by rememberSaveable { mutableStateOf(initial?.always == true) }
+    var expires by rememberSaveable { mutableStateOf(initial?.expires) }
+    var pieceG by rememberSaveable { mutableStateOf(initial?.pieceG?.takeIf { it > 0.0 }?.let { Meals.fmtNum(it) } ?: "") }
+    var pickExp by rememberSaveable { mutableStateOf(false) }
     DomovAlert(
         onDismissRequest = onDismiss,
         title = { Text(if (initial == null) "Nová zásoba" else "Zásoba") },
@@ -1659,7 +1660,7 @@ private fun ImportRecipeDialog(
     onDismiss: () -> Unit,
     onParsed: (RecipeImport.Result) -> Unit,
 ) {
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<RecipeImport.Result?>(null) }
@@ -1674,7 +1675,8 @@ private fun ImportRecipeDialog(
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
-                        val r = Http.send("GET", url, headers = mapOf("User-Agent" to "Mozilla/5.0 (Android) Domov", "Accept-Language" to "sk,cs,en"))
+                        // appka nepovoľuje nešifrované HTTP: http:// odkaz skúsiť cez https:// (väčšina webov ho má)
+                        val r = Http.getPage(RecipeImport.secureUrl(url), headers = mapOf("User-Agent" to "Mozilla/5.0 (Android) Domov", "Accept-Language" to "sk,cs,en"))
                         if (r.code in 200..299) RecipeImport.fromHtml(r.body, known) else null
                     }.getOrNull()
                 }

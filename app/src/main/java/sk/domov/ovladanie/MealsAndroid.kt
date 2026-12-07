@@ -1,6 +1,7 @@
 package sk.domov.ovladanie
 
 import android.content.Context
+import org.json.JSONObject
 
 /** Úložisko jedálnička (recepty, týždenný plán, zásoby) v súbore [Meals.PREFS]. */
 object MealsStore {
@@ -264,12 +265,50 @@ object MealsStore {
      * Pri príchode z iného telefónu sa nevolá — zásoby prídu samostatne synchronizáciou.
      */
     @Synchronized
-    fun addPurchased(c: Context, rawName: String) {
+    fun addPurchased(c: Context, rawName: String, shopItemId: String = "") {
         if (rawName.isBlank()) return
         val before = pantry(c)
         val now = System.currentTimeMillis()
         val me = HouseholdStore.phoneId(c)
-        writePantry(c, Meals.addPurchased(before, rawName, now, me), before)
+        val next = Meals.addPurchased(before, rawName, now, me)
+        writePantry(c, next, before)
+        if (shopItemId.isNotBlank()) {
+            // zapamätať, čo sa zmenilo, aby sa dalo vrátiť pri zrušení odškrtnutia (len v tomto telefóne)
+            val changed = next.firstOrNull { n -> before.none { it == n } } ?: return
+            val undo = undoMap(c)
+            undo.put(shopItemId, JSONObject()
+                .put("p", changed.id)
+                .put("u", changed.updatedAt)
+                .put("at", now)
+                .apply { before.firstOrNull { it.id == changed.id }?.let { put("b", Meals.pantryObj(it)) } })
+            saveUndo(c, undo, now)
+        }
+    }
+
+    /** Odškrtnutie v nákupe sa zrušilo: vráti zásobu do stavu pred [addPurchased] (ak sa odvtedy nezmenila). */
+    @Synchronized
+    fun undoPurchased(c: Context, shopItemId: String) {
+        val undo = undoMap(c)
+        val e = undo.optJSONObject(shopItemId) ?: return
+        undo.remove(shopItemId)
+        val now = System.currentTimeMillis()
+        saveUndo(c, undo, now)
+        val before = pantry(c)
+        val prev = e.optJSONObject("b")?.let { Meals.pantryFrom(it) }
+        val next = Meals.undoPurchased(before, e.optString("p"), prev, e.optLong("u"), now, HouseholdStore.phoneId(c))
+        if (next != before) writePantry(c, next, before)
+    }
+
+    private fun undoPrefs(c: Context) = c.getSharedPreferences("domov_meals_undo", Context.MODE_PRIVATE)
+
+    private fun undoMap(c: Context): JSONObject =
+        try { JSONObject(undoPrefs(c).getString("undo", null) ?: "{}") } catch (_: Exception) { JSONObject() }
+
+    private fun saveUndo(c: Context, undo: JSONObject, now: Long) {
+        // staršie ako 3 dni sa zahodia (späť sa vracia hneď po omylom odškrtnutí)
+        val keys = undo.keys().asSequence().toList()
+        for (k in keys) if (now - (undo.optJSONObject(k)?.optLong("at") ?: 0L) > 3L * 24 * 3600 * 1000) undo.remove(k)
+        undoPrefs(c).edit().putString("undo", undo.toString()).apply()
     }
 
     @Synchronized

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -70,6 +72,13 @@ object SettingsPage {
     fun deviceSettings(id: String): String = DEVICE_SET_PREFIX + id
     fun deviceSettingsId(page: String): String? = page.takeIf { it.startsWith(DEVICE_SET_PREFIX) }?.removePrefix(DEVICE_SET_PREFIX)
 
+    /** „1 záznam“, „2 záznamy“, „5 záznamov“ (trezor Heslá). */
+    fun vaultCount(n: Int): String = when (n) {
+        1 -> "záznam"
+        2, 3, 4 -> "záznamy"
+        else -> "záznamov"
+    }
+
     fun phonesText(n: Int): String = when (n) {
         1 -> "Len tento telefón"
         2, 3, 4 -> "$n telefóny"
@@ -87,7 +96,6 @@ internal fun SettingsTab(vm: HomeViewModel, devices: List<Device>, cloudSet: Boo
     val version = remember { appVersion(context) }
     val phones = remember { HouseholdStore.members(context).size + 1 }
     val pcs = remember { runCatching { PcStore.list(context).size }.getOrDefault(0) }
-    val moon = remember { MoonStore.visible(context) }
     val brief = remember { MorningBriefStore.enabled(context) to MorningBriefStore.time(context) }
     val eventsTime = remember { EventsStore.time(context) }
     val auto = remember { runCatching { BackupManager.auto(context) }.getOrNull() }
@@ -147,18 +155,18 @@ internal fun SettingsTab(vm: HomeViewModel, devices: List<Device>, cloudSet: Boo
                 Sym.calendarToday, "Kalendár a nákup",
                 "Spoločný kalendár, nákup, jedálniček a denné upozornenie o ${clockMinutes(eventsTime)}",
             ) { onPage(SettingsPage.CALENDAR) }
-            val place = weather.location?.name?.ifBlank { null }
+            val home = HomeStore.layout(context, weather.settings.visible, MoonStore.visible(context))
             CategoryRow(
                 Sym.dashboardCustomize, "Čo je na karte Domov",
-                when {
-                    !weather.settings.visible -> "Počasie skryté"
-                    place != null -> "Počasie: $place"
-                    else -> "Počasie: miesto nenastavené"
-                } + (if (moon) " · fáza mesiaca" else ""),
+                home.summary(weather.location?.name),
             ) { onPage(SettingsPage.SCREEN) }
         }
 
         DomovCard(padding = 10.dp, spacing = 0.dp) {
+            CategoryRow(
+                Sym.lock, "Heslá",
+                "Trezor s vlastným hlavným heslom · odtlačok, generátor, záloha",
+            ) { onPage("vault") }
             CategoryRow(
                 Sym.backup, "Záloha",
                 if (auto?.enabled == true) "Automatická záloha zapnutá · export zariadení" else "Záloha, obnovenie a export zariadení",
@@ -210,6 +218,7 @@ internal fun SettingsSubPage(title: String, onBack: () -> Unit, subtitle: String
                 .fillMaxSize()
                 .padding(padding)
                 .consumeWindowInsets(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -314,21 +323,70 @@ internal fun SettingsScreenPage(vm: HomeViewModel, onBack: () -> Unit, onPage: (
     val context = LocalContext.current
     val weather by vm.weather.ui.collectAsState()
     var moonVisible by remember { mutableStateOf(MoonStore.visible(context)) }
-    SettingsSubPage("Čo je na karte Domov", onBack, subtitle = "Počasie a fáza mesiaca") {
+    var stored by remember { mutableStateOf(HomeStore.stored(context)) }
+    val layout = stored.copy(weather = weather.settings.visible, moon = moonVisible)
+
+    fun apply(next: HomeLayout) {
+        stored = next
+        moonVisible = next.moon
+        HomeStore.save(context, next)
+        MoonStore.setVisible(context, next.moon)
+        if (next.weather != weather.settings.visible) vm.weather.setVisible(next.weather)
+    }
+
+    SettingsSubPage("Čo je na karte Domov", onBack, subtitle = "Vyber, čo sa má ukázať na Domove") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { apply(layout.all(true)) }, enabled = !layout.allOn) { Text("Zapnúť všetko") }
+            TextButton(onClick = { apply(layout.all(false)) }, enabled = layout.anyOn) { Text("Vypnúť všetko") }
+        }
+        SectionLabel("Hlavička")
         DomovCard(padding = 10.dp, spacing = 0.dp) {
-            SettingRow(
+            HomePartRow(Sym.mood, "Pozdrav", "Dobrý deň, dobré ráno alebo dobrý večer podľa času", layout.greet) { apply(layout.copy(greet = it)) }
+            HomePartRow(Sym.skillet, "Varíme", "Tlačidlo v hlavičke, otvorí jedálniček", layout.cook) { apply(layout.copy(cook = it)) }
+            HomePartRow(Sym.powerSettingsNew, "Všetko vypnúť", "Tlačidlo v hlavičke, s potvrdením", layout.allOff) { apply(layout.copy(allOff = it)) }
+        }
+        SectionLabel("Stav")
+        DomovCard(padding = 10.dp, spacing = 0.dp) {
+            HomePartRow(Sym.homeFill, "Kto je doma", "Pilulka s menami, kto je práve doma", layout.who) { apply(layout.copy(who = it)) }
+            HomePartRow(Sym.wbTwilight, "Východ a západ slnka", "Pilulka s dnešným východom a západom", layout.sun) { apply(layout.copy(sun = it)) }
+        }
+        SectionLabel("Karty")
+        DomovCard(padding = 10.dp, spacing = 0.dp) {
+            HomePartRow(
                 Sym.partlyCloudyDay, "Počasie",
-                caption = weather.location?.name?.ifBlank { null } ?: if (weather.settings.visible) "Miesto nie je nastavené" else "Skryté na Domove",
+                weather.location?.name?.ifBlank { null } ?: if (layout.weather) "Miesto nie je nastavené" else "Skryté na Domove",
+                layout.weather,
+                onToggle = { apply(layout.copy(weather = it)) },
                 onClick = { onPage("weather") },
             )
-            SettingRow(
-                Sym.darkMode, "Fáza mesiaca",
-                caption = "Úzky pás pod počasím na karte Domov",
-                onClick = { moonVisible = !moonVisible; MoonStore.setVisible(context, moonVisible) },
-                trailing = { DomovSwitch(checked = moonVisible, onCheckedChange = { moonVisible = it; MoonStore.setVisible(context, it) }) },
-            )
+            HomePartRow(Sym.darkMode, "Fáza mesiaca", "Úzky pás pod počasím (alebo samostatne, keď je počasie skryté)", layout.moon) { apply(layout.copy(moon = it)) }
+            HomePartRow(Sym.calendarToday, "Dnes", "Udalosti, narodeniny a meniny", layout.today) { apply(layout.copy(today = it)) }
+            HomePartRow(CartIcon, "Nákup", "Môj a spoločný nákupný zoznam", layout.shop) { apply(layout.copy(shop = it)) }
+            HomePartRow(Sym.lightbulb, "Zariadenia", "Dlaždice zariadení v skupinách", layout.devices) { apply(layout.copy(devices = it)) }
         }
+        InfoHint(
+            "Keď nie je zapnuté nič, na karte Domov ostane len krátka poznámka s odkazom sem. " +
+                "Upozornenia (Automatika nebeží, odchod, Bez WiFi) sa ukážu, keď treba – tie sa vypnúť nedajú. " +
+                "Ranný prehľad je notifikácia a Chat má vlastnú záložku, na karte Domov nie sú. " +
+                "Počasie a fáza mesiaca sa ukladajú ako doteraz (aj do zálohy); ostatné voľby tiež idú do zálohy, staršie zálohy ich nechajú zapnuté.",
+        )
     }
+}
+
+@Composable
+private fun HomePartRow(
+    icon: ImageVector,
+    title: String,
+    caption: String,
+    checked: Boolean,
+    onClick: (() -> Unit)? = null,
+    onToggle: (Boolean) -> Unit,
+) {
+    SettingRow(
+        icon, title, caption = caption,
+        onClick = onClick ?: { onToggle(!checked) },
+        trailing = { DomovSwitch(checked = checked, onCheckedChange = onToggle) },
+    )
 }
 
 @Composable

@@ -3,9 +3,6 @@ package sk.domov.ovladanie
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.location.Location
-import android.location.LocationManager
-import android.os.Build
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -14,15 +11,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /** Nastavenie (zálohuje sa) a posledná odpoveď (nezálohuje sa). */
@@ -34,6 +28,20 @@ object WeatherStore {
     fun saveCache(c: Context, w: WeatherCache) = prefs(c).edit().putString("cache", w.toJson()).apply()
     fun lastAttempt(c: Context) = prefs(c).getLong("attempt", 0L)
     fun setLastAttempt(c: Context, t: Long) = prefs(c).edit().putLong("attempt", t).apply()
+
+    // 1.69.8: automatická poloha. Len v telefóne – do zálohy `.domov` ide naďalej iba „settings“ (Backup.kt).
+    fun mode(c: Context) = WeatherAuto.mode(prefs(c).getString("mode", null), settings(c))
+    fun setMode(c: Context, m: WeatherMode) = prefs(c).edit().putString("mode", m.name).apply()
+    fun fix(c: Context) = AutoFix.fromJson(prefs(c).getString("autofix", null))
+    fun saveFix(c: Context, f: AutoFix) = prefs(c).edit().putString("autofix", f.toJson()).apply()
+    fun lastLocate(c: Context) = prefs(c).getLong("autotry", 0L)
+    fun setLastLocate(c: Context, t: Long) = prefs(c).edit().putLong("autotry", t).apply()
+    /** Appka už raz požiadala o povolenie polohy (karta sa potom už nepýta, v nastavení ostáva tlačidlo). */
+    fun asked(c: Context) = prefs(c).getBoolean("autoasked", false)
+    fun setAsked(c: Context) = prefs(c).edit().putBoolean("autoasked", true).apply()
+
+    /** Nastavenie, podľa ktorého sa počasie ukáže (karta, ranný prehľad, slnko): v automatickom režime zistená poloha. */
+    fun effective(c: Context): WeatherSettings = WeatherAuto.effective(settings(c), mode(c), fix(c))
 }
 
 data class WeatherUi(
@@ -43,6 +51,11 @@ data class WeatherUi(
     val fetchedAt: Long = 0L,
     val loading: Boolean = false,
     val error: String? = null,
+    /** 1.69.8: automatická poloha – režim, posledná zistená poloha, práve sa zisťuje, už sa žiadalo o povolenie. */
+    val mode: WeatherMode = WeatherMode.AUTO,
+    val fix: AutoFix? = null,
+    val locating: Boolean = false,
+    val asked: Boolean = false,
 )
 
 /** Počasie na hlavnej obrazovke: cache, obnovenie najviac raz za 30 min, chyby ako text – nikdy nezhodí appku. */
@@ -99,11 +112,39 @@ class WeatherController(context: Context, private val scope: CoroutineScope) {
     /** Načíta nastavenie a uložené údaje (bez siete). */
     private fun load() {
         val s = WeatherStore.settings(app)
+        val mode = WeatherStore.mode(app)
+        val fix = WeatherStore.fix(app)
         val (hl, ho) = homeLocation()
-        val loc = WeatherPolicy.location(s, hl, ho)
+        val loc = WeatherPolicy.location(WeatherAuto.effective(s, mode, fix), hl, ho)
         val cache = WeatherStore.cache(app)?.takeIf { loc != null && WeatherPolicy.samePlace(it, loc) }
         val f = cache?.let { runCatching { WeatherApi.parseForecast(it.raw) }.getOrNull() }
-        _ui.value = _ui.value.copy(settings = s, location = loc, forecast = f, fetchedAt = if (f != null) cache.fetchedAt else 0L)
+        _ui.value = _ui.value.copy(settings = s, location = loc, forecast = f, fetchedAt = if (f != null) cache.fetchedAt else 0L,
+            mode = mode, fix = fix, asked = WeatherStore.asked(app))
+    }
+
+    /**
+     * Automatická poloha (1.69.8): zistí ju, len ak je načase (najviac raz za 45 min, pri potiahnutí nadol po 10 min)
+     * a uloží ju. Poradie: sieť (mobilná sieť/WiFi, bez GPS) → odhad podľa IP → posledná uložená. Pri posune pod 5 km
+     * ostanú súradnice rovnaké, takže sa počasie nesťahuje znova. Vráti true, ak sa zistila nová poloha.
+     */
+    private suspend fun locate(trigger: LocateTrigger): Boolean {
+        val old = WeatherStore.fix(app)
+        val now = System.currentTimeMillis()
+        if (!WeatherAuto.shouldLocate(old, WeatherStore.lastLocate(app), now, trigger, canUpgrade = hasLocationPermission(app))) return false
+        WeatherStore.setLastLocate(app, now)
+        _ui.value = _ui.value.copy(locating = true)
+        try {
+            val net = WeatherLocator.network(app, now)
+            val netUsable = WeatherAuto.choose(net, null, null, now)?.raw != null
+            val network = cm?.activeNetwork
+            val ip = if (netUsable) null else WeatherLocator.ip(network, now)
+            val raw = WeatherAuto.choose(net, ip, old, now)?.raw ?: return false
+            val name = if (WeatherAuto.needsName(old, raw)) WeatherLocator.name(app, raw.lat, raw.lon, network) else null
+            WeatherStore.saveFix(app, WeatherAuto.merge(old, raw, name, now))
+            return true
+        } finally {
+            _ui.value = _ui.value.copy(locating = false)
+        }
     }
 
     /** Obnoví počasie, ak treba (otvorenie appky, návrat, potiahnutie nadol = force). */
@@ -111,14 +152,19 @@ class WeatherController(context: Context, private val scope: CoroutineScope) {
         scope.launch(Dispatchers.IO + handler) {
             mutex.withLock {
                 load()
-                val st = _ui.value
+                var st = _ui.value
                 if (!st.settings.visible) return@withLock
+                // 1.69.8: v automatickom režime najprv poloha (ak je načase), potom počasie pre ňu
+                if (st.mode == WeatherMode.AUTO && !(afterError && st.error == null) && locate(if (force || afterError) LocateTrigger.PULL else LocateTrigger.REGULAR)) {
+                    load()
+                    st = _ui.value
+                }
                 val loc = st.location ?: return@withLock
                 val now = System.currentTimeMillis()
                 val cache = WeatherStore.cache(app)
                 // po chybe a zmene siete: znova hneď (len ak chyba stále trvá)
                 if (afterError && st.error == null) return@withLock
-                val due = WeatherPolicy.shouldFetch(cache, loc, now, force, WeatherStore.lastAttempt(app)) ||
+                val due = WeatherPolicy.shouldFetch(cache, loc, now, force, WeatherStore.lastAttempt(app), outdated = cache != null && WeatherApi.isOldFormat(cache.raw)) ||
                     (afterError && now - WeatherStore.lastAttempt(app) >= 10_000L)
                 if (!due) return@withLock
                 _ui.value = st.copy(loading = true, error = null)
@@ -142,6 +188,7 @@ class WeatherController(context: Context, private val scope: CoroutineScope) {
     }
 
     fun setPlace(p: Place) {
+        WeatherStore.setMode(app, WeatherMode.MANUAL)
         WeatherStore.saveSettings(app, WeatherStore.settings(app).copy(source = WeatherSource.CITY, name = p.name, lat = round(p.lat), lon = round(p.lon), visible = true))
         refresh()
     }
@@ -154,18 +201,36 @@ class WeatherController(context: Context, private val scope: CoroutineScope) {
         }.recoverCatching { e -> throw IllegalArgumentException(errorText(e, false, search = true)) }
     }
 
-    /** Poloha telefónu (len približná, povolenie pýta UI). Vráti chybu alebo null. */
-    suspend fun usePhoneLocation(): String? = withContext(Dispatchers.IO) {
-        try {
-            val l = phoneLocation(app) ?: return@withContext "Polohu sa nepodarilo zistiť. Zapni v telefóne polohu alebo vyber mesto."
-            WeatherStore.saveSettings(app, WeatherStore.settings(app).copy(source = WeatherSource.PHONE, name = "Poloha telefónu", lat = round(l.latitude), lon = round(l.longitude), visible = true))
-            refresh()
-            null
-        } catch (e: SecurityException) {
-            "Appka nemá povolenie na polohu. Povoľ ho alebo vyber mesto."
-        } catch (e: Exception) {
-            "Polohu sa nepodarilo zistiť (${e.message ?: e.javaClass.simpleName})."
+    /** Appka už požiadala o povolenie polohy (po odpovedi v systémovom dialógu, aj keď ho používateľ odmietol). */
+    fun markAsked() {
+        WeatherStore.setAsked(app)
+        _ui.value = _ui.value.copy(asked = true)
+    }
+
+    /**
+     * Zapne automatickú polohu a hneď ju zistí (tlačidlá „Zistiť polohu“, „Automaticky“, po udelení povolenia).
+     * Funguje aj bez povolenia (odhad podľa IP). Vráti text chyby alebo null.
+     */
+    suspend fun useAuto(): String? {
+        val err = withContext(Dispatchers.IO) {
+            mutex.withLock {
+                WeatherStore.setMode(app, WeatherMode.AUTO)
+                load()
+                if (locate(LocateTrigger.MANUAL)) load()
+                if (WeatherStore.fix(app) == null) "Polohu sa nepodarilo zistiť. Skontroluj internet, povoľ približnú polohu alebo vyber mesto." else null
+            }
         }
+        refresh()
+        return err
+    }
+
+    /** Späť na ručne vybrané mesto (ak nejaké je uložené). Vráti false, ak žiadne mesto vybrané nebolo. */
+    fun useManual(): Boolean {
+        val s = WeatherStore.settings(app)
+        if (s.source != WeatherSource.CITY || s.lat == null) return false
+        WeatherStore.setMode(app, WeatherMode.MANUAL)
+        refresh()
+        return true
     }
 
     companion object {
@@ -200,45 +265,5 @@ class WeatherController(context: Context, private val scope: CoroutineScope) {
 
         fun hasLocationPermission(ctx: Context) =
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-        /** Posledná známa (alebo jedna čerstvá) približná poloha. */
-        @Suppress("MissingPermission")
-        suspend fun phoneLocation(ctx: Context): Location? {
-            if (!hasLocationPermission(ctx)) throw SecurityException("bez povolenia")
-            val lm = ctx.getSystemService(LocationManager::class.java) ?: return null
-            val providers = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
-            val last = providers.mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }.maxByOrNull { it.time }
-            if (last != null && System.currentTimeMillis() - last.time < 24 * 3600_000L) return last
-            if (Build.VERSION.SDK_INT >= 30) {
-                // všetci dostupní poskytovatelia naraz – vyhrá prvá platná poloha (na niektorých telefónoch
-                // „fused“ pri približnej polohe nevráti nič, kým GPS/sieť áno)
-                val wanted = listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER).filter { it in providers }
-                if (wanted.isNotEmpty()) {
-                    val signals = mutableListOf<android.os.CancellationSignal>()
-                    val fresh = withTimeoutOrNull(20_000) {
-                        suspendCancellableCoroutine<Location?> { cont ->
-                            cont.invokeOnCancellation { signals.forEach { runCatching { it.cancel() } } }
-                            var pending = wanted.size
-                            val main = ContextCompat.getMainExecutor(ctx)
-                            for (provider in wanted) {
-                                val signal = android.os.CancellationSignal().also { signals += it }
-                                try {
-                                    lm.getCurrentLocation(provider, signal, main) { l ->
-                                        pending--
-                                        if (cont.isActive && (l != null || pending <= 0)) cont.resume(l)
-                                    }
-                                } catch (e: Exception) {
-                                    pending--
-                                    if (cont.isActive && pending <= 0) cont.resume(null)
-                                }
-                            }
-                        }
-                    }
-                    signals.forEach { runCatching { it.cancel() } }
-                    if (fresh != null) return fresh
-                }
-            }
-            return last
-        }
     }
 }

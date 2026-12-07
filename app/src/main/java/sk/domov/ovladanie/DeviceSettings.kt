@@ -18,6 +18,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -186,21 +187,22 @@ internal fun DeviceSettingsScreen(
     val kindTitle = deviceKindTitle(device, values)
     val extras = remember(device, values) { DeviceSettingsRegistry.of(device, values) }
 
-    var name by remember(device.id, device.name) { mutableStateOf(device.name) }
-    var group by remember(device.id, device.group) { mutableStateOf(device.group) }
-    var newGroup by remember { mutableStateOf("") }
-    var ip by remember(device.id, device.ip) { mutableStateOf(device.ip) }
-    var devId by remember(device.id, device.devId) { mutableStateOf(device.devId) }
+    var name by rememberSaveable(device.id, device.name) { mutableStateOf(device.name) }
+    var group by rememberSaveable(device.id, device.group) { mutableStateOf(device.group) }
+    var newGroup by rememberSaveable { mutableStateOf("") }
+    var ip by rememberSaveable(device.id, device.ip) { mutableStateOf(device.ip) }
+    var devId by rememberSaveable(device.id, device.devId) { mutableStateOf(device.devId) }
+    // lokálny kľúč zámerne nie v uloženom stave okna (Bundle); otočenie aktivitu neruší (configChanges)
     var key by remember(device.id, device.localKey) { mutableStateOf(device.localKey) }
-    var version by remember(device.id, device.version) { mutableStateOf(device.version) }
-    var powerDp by remember(device.id, device.powerDp) { mutableStateOf(device.powerDp) }
-    var labels by remember(device.id, device.labels) { mutableStateOf(labelsToText(device.labels)) }
-    var hidden by remember(device.id, device.hidden) { mutableStateOf(device.hidden) }
-    var hiddenText by remember(device.id, device.hidden) { mutableStateOf(device.hidden.joinToString(", ")) }
-    var showKey by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(false) }
-    var showTech by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var version by rememberSaveable(device.id, device.version) { mutableStateOf(device.version) }
+    var powerDp by rememberSaveable(device.id, device.powerDp) { mutableStateOf(device.powerDp) }
+    var labels by rememberSaveable(device.id, device.labels) { mutableStateOf(labelsToText(device.labels)) }
+    var hidden by rememberSaveable(device.id, device.hidden) { mutableStateOf(device.hidden) }
+    var hiddenText by rememberSaveable(device.id, device.hidden) { mutableStateOf(device.hidden.joinToString(", ")) }
+    var showKey by rememberSaveable { mutableStateOf(false) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    var showTech by rememberSaveable { mutableStateOf(false) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
 
     val allDevices = devices
     val cached: (Device) -> Map<String, Any> = { d ->

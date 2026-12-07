@@ -306,23 +306,20 @@ object ShoppingList {
 
 /**
  * Jedna vec z histórie nákupov: koľkokrát sa pridala, kedy naposledy, a (od 1.45) kedy sa naposledy kúpila
- * ([bought] = časy odškrtnutia, najviac [ShoppingHistory.MAX_BOUGHT], vzostupne). Z nich sa počíta, kedy treba kúpiť znova.
+ * ([bought] = časy odškrtnutia, najviac [ShoppingHistory.MAX_BOUGHT], vzostupne). Časy nákupov ostávajú v údajoch
+ * (záloha a staršie telefóny), v 1.69.10 sa z nich už nič neukazuje.
  */
 data class ShopHistoryEntry(val name: String, val count: Int, val lastAt: Long, val bought: List<Long> = emptyList())
 
 /**
- * História pridaných vecí bez Androidu. Prežije „Vymazať kúpené“ – maže sa z nej len ručne (podržaním návrhu)
- * alebo keď sa nekúpená položka hneď odstráni (preklep). Porovnáva sa bez ohľadu na veľkosť písmen a diakritiku.
+ * História pridaných vecí bez Androidu (návrhy pri písaní). Prežije „Vymazať kúpené“ – maže sa z nej len ručne
+ * (podržaním návrhu) alebo keď sa nekúpená položka hneď odstráni (preklep). Porovnáva sa bez ohľadu na veľkosť písmen a diakritiku.
  */
 object ShoppingHistory {
     const val MAX = 300
     const val SUGGESTIONS = 5
-    const val CHIPS = 10
-    /** Koľko posledných nákupov jednej veci si pamätať (na odhad, ako často sa kupuje). */
+    /** Koľko posledných nákupov jednej veci si pamätať (údaj ostáva v zálohe; v 1.69.10 sa z neho nič neukazuje). */
     const val MAX_BOUGHT = 10
-    const val DAY_MS = 24L * 60 * 60 * 1000
-    /** Kým nie sú aspoň 2 nákupy, ráta sa, že sa vec kupuje raz za týždeň. */
-    const val DEFAULT_INTERVAL_MS = 7 * DAY_MS
 
     /** „Šalát“ → „salat“: malé písmená bez diakritiky (na porovnanie a hľadanie). */
     fun fold(text: String): String =
@@ -350,7 +347,7 @@ object ShoppingHistory {
         return history.mapNotNull { if (fold(it.name) == key) (if (it.count <= 1) null else it.copy(count = it.count - 1)) else it }
     }
 
-    /** Úplne odstráni vec z návrhov (podržaním návrhu alebo tlačidla). */
+    /** Úplne odstráni vec z návrhov (podržaním návrhu pri písaní). */
     fun delete(history: List<ShopHistoryEntry>, name: String): List<ShopHistoryEntry> {
         val key = fold(name)
         return history.filter { fold(it.name) != key }
@@ -406,37 +403,6 @@ object ShoppingHistory {
         return history.map { if (fold(it.name) == key) it.copy(bought = it.bought - at) else it }
     }
 
-    /**
-     * Ako často sa vec kupuje: medián medzier medzi nákupmi (aspoň 1 deň).
-     * Pri menej ako 2 nákupoch [DEFAULT_INTERVAL_MS] (týždeň).
-     */
-    fun interval(e: ShopHistoryEntry): Long {
-        val t = e.bought.sorted()
-        if (t.size < 2) return DEFAULT_INTERVAL_MS
-        val gaps = t.zipWithNext { a, b -> b - a }.sorted()
-        val m = gaps.size / 2
-        val median = if (gaps.size % 2 == 1) gaps[m] else (gaps[m - 1] + gaps[m]) / 2
-        return median.coerceAtLeast(DAY_MS)
-    }
-
-    /** Posledný nákup; staršia história (pred 1.45) bez nákupov použije čas posledného pridania. */
-    fun lastBought(e: ShopHistoryEntry): Long = e.bought.maxOrNull() ?: e.lastAt
-
-    /** Koľko „intervalov“ uplynulo od posledného nákupu (1.0 = práve treba kúpiť, 2.0 = dvakrát po termíne). */
-    fun dueRatio(e: ShopHistoryEntry, now: Long): Double = (now - lastBought(e)).toDouble() / interval(e)
-
-    /**
-     * Rýchle tlačidlá „Často kupuješ“: len veci, ktoré **treba kúpiť znova** – nie sú v zozname vôbec (ani kúpené,
-     * ešte nevymazané) a od posledného nákupu uplynul aspoň ich obvyklý čas. Najviac po termíne hore, potom podľa počtu.
-     */
-    fun due(history: List<ShopHistoryEntry>, items: List<ShopItem>, now: Long, limit: Int = CHIPS): List<ShopHistoryEntry> {
-        val skip = items.filter { !it.deleted }.map { fold(it.name) }.toSet()
-        return history
-            .filter { fold(it.name) !in skip && dueRatio(it, now) >= 1.0 }
-            .sortedWith(compareByDescending<ShopHistoryEntry> { dueRatio(it, now) }.thenByDescending { it.count }.thenByDescending { it.lastAt })
-            .take(limit)
-    }
-
     fun toJson(history: List<ShopHistoryEntry>): String {
         val a = JSONArray()
         history.forEach {
@@ -471,7 +437,7 @@ object ShoppingHistory {
 
     /**
      * Prvé spustenie novej verzie: história sa naplní z terajšieho zoznamu (každá vec raz),
-     * aby návrhy a tlačidlá fungovali hneď, nie až po týždni nakupovania.
+     * aby návrhy pri písaní fungovali hneď, nie až po týždni nakupovania.
      */
     fun seed(items: List<ShopItem>): List<ShopHistoryEntry> {
         var h = emptyList<ShopHistoryEntry>()

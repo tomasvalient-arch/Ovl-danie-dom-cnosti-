@@ -44,6 +44,14 @@ fun main() {
 
     val dcl = Meals.parseAmount("Mlieko 2 dcl")
     check("dcl ide na ml", dcl.name == "Mlieko" && qtyEq(dcl.amount, 200.0) && dcl.unit == "ml")
+    val dl = Meals.parseAmount("Mlieko 5 dl")
+    check("dl ide na ml (N4)", dl.name == "Mlieko" && qtyEq(dl.amount, 500.0) && dl.unit == "ml")
+    val dkg = Meals.parseAmount("Syr 20 dkg")
+    check("dkg ide na g (N4)", dkg.name == "Syr" && qtyEq(dkg.amount, 200.0) && dkg.unit == "g")
+    val dag = Meals.parseAmount("Šunka 15 dag")
+    check("dag ide na g (N4)", dag.name == "Šunka" && qtyEq(dag.amount, 150.0) && dag.unit == "g")
+    check("„kg“ sa nepomýli s „dkg“", Meals.parseAmount("Múka 1 kg").let { it.unit == "kg" && qtyEq(it.amount, 1.0) })
+    check("„l“ sa nepomýli s „dl“", Meals.parseAmount("Voda 2 l").let { it.unit == "l" && qtyEq(it.amount, 2.0) })
 
     val kusov = Meals.parseAmount("Paradajky 3 kusy")
     check("alias kusy → ks", kusov.unit == "ks" && qtyEq(kusov.amount, 3.0) && kusov.name == "Paradajky")
@@ -440,6 +448,16 @@ fun main() {
     val (_, longWhole) = HouseSync.reassemble(org.json.JSONObject(), longItems, 10L)
     val longBack = Meals.recipeFrom(longWhole.single().getJSONObject("p"))!!
     check("postup: recept s ${longSteps.size} krokmi sa rozdelí na ${longPacks.size} správ a po zložení je rovnaký", longPacks.size >= 2 && longBack.steps == longSteps && longBack.ingredients == longRecipe.ingredients && longBack.name == longRecipe.name)
+
+    // D3 (1.69.2): lyžica, lyžička, hlavička, plátok, vrecko nie sú kusy
+    check("D3: lyžica → PL vo všetkých tvaroch", listOf("lyžica", "lyžice", "lyžíc", "Lyžicu", "polievková lyžica", "pol. lyžice").all { Meals.softLabel(it) == "PL" })
+    check("D3: lyžička → ČL", listOf("lyžička", "lyžičky", "lyžičiek", "čajová lyžička", "kávové lyžičky").all { Meals.softLabel(it) == "ČL" })
+    check("D3: hlavička → hlávka", Meals.softLabel("hlavička") == "hlávka" && Meals.softLabel("hlavičky") == "hlávka")
+    check("D3: plátok a vrecko", Meals.softLabel("plátky") == "plátok" && Meals.softLabel("plátkov") == "plátok" && Meals.softLabel("vrecká") == "vrecko" && Meals.softLabel("vrecúško") == "vrecko")
+    check("D3: rodina nie je ks", listOf("lyžica", "lyžička", "hlavička", "plátok", "vrecko").none { Meals.family(it) == "ks" })
+    check("D3: 2 lyžice sa nezlúčia so zásobou v kusoch", !Meals.canMerge("lyžice", "ks") && Meals.canMerge("lyžice", "PL"))
+    check("D3: tvary podľa počtu", Meals.softWord("plátok", 1.0) == "plátok" && Meals.softWord("plátok", 3.0) == "plátky" && Meals.softWord("vrecko", 5.0) == "vreciek")
+    check("D3: ks, g, cl a neznáme ostávajú", Meals.family("ks") == "ks" && Meals.family("g") == "g" && Meals.softLabel("cl") == null && Meals.softLabel("veľký kus") == null)
 
     println("MealsTest OK")
 }

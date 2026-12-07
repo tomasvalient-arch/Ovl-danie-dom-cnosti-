@@ -53,7 +53,8 @@ object DeviceClient {
 
     /** Načíta všetky hodnoty (DP) zariadenia, zoradené podľa čísla DP. */
     fun readState(network: Network, d: Device): Map<String, Any> = try {
-        exclusive(d) { closeLive(d); readStateOnce(network, d) }
+        // brána a jej podzariadenia: cez trvalé spojenie, ak je otvorené (žiadne ďalšie spojenie s bránou)
+        GatewayHub.read(d) ?: exclusive(d) { closeLive(d); readStateOnce(network, d) }
     } catch (e: Exception) {
         CommandLog.addThrottled(d.devId, "read-fail", "✗ čítanie stavu zlyhalo: ${describe(e)}", 5000)
         throw e
@@ -132,6 +133,7 @@ object DeviceClient {
                 onInfo("Zariadenie nemá nastavenú IP adresu")
                 return
             }
+            if (GatewayHub.watch(d, durationMs, cancelled, onDps, onInfo)) return
             val extra = if (d.isSub) IntArray(0) else LightChannels.hiddenDps(d).mapNotNull { it.toIntOrNull() }.toIntArray()
             client(network, d).monitor(extra, durationMs, object : TuyaDevice.MonitorListener {
                 override fun onFrame(cmd: Int, retcode: Int, text: String) {
@@ -156,6 +158,7 @@ object DeviceClient {
         val json = JSONObject()
         for ((k, v) in values) json.put(k, v)
         CommandLog.add(d.devId, "→ $json  [$src]")
+        if (GatewayHub.send(d, json.toString())) return
         try {
             exclusive(d) { closeLive(d); client(network, d).setDps(json.toString()) }
         } catch (e: Exception) {
@@ -219,6 +222,7 @@ object DeviceClient {
         for ((k, v) in values) json.put(k, v)
         CommandLog.addThrottled(d.devId, "live", "→ $json  [posuvník]", 1000)
         if (d.isSub) {
+            if (GatewayHub.send(d, json.toString())) return
             // cez bránu bez trvalého spojenia: každé spojenie je krátke a po jednom (zámok brány)
             exclusive(d) { client(network, d).setDps(json.toString()) }
             return
@@ -273,6 +277,12 @@ object StateCache {
     const val SRC_AUTO_CLOUD = "automatika cez cloud"
     const val SRC_MANUAL_WIFI = "ručne cez WiFi"
     const val SRC_MANUAL_CLOUD = "ručne cez cloud"
+    const val SRC_PUSH = "hlásenie brány"
+    /** 1.69.14: stav prečítaný z Tuya cloudu mimo domácej WiFi (len čítanie, bez príkazu). */
+    const val SRC_CLOUD = CloudState.SRC_CLOUD
+
+    /** Bol stav naozaj prečítaný zo zariadenia (nie len predpokladaný po príkaze)? Taký cloud so starším časom neprepíše. */
+    fun observed(meta: Meta?): Boolean = meta == null || meta.source == SRC_WIFI || meta.source == SRC_PUSH
 
     data class Meta(val time: Long, val source: String)
 
@@ -353,7 +363,19 @@ object WidgetPrefs {
     fun deviceId(context: Context, widgetId: Int): String? =
         prefs(context).getString("w_$widgetId", null)
 
+    /** Widget pre jeden okruh viacnásobného vypínača: DP a názov okruhu (bez nich = hlavný vypínač). */
+    fun setChannel(context: Context, widgetId: Int, dp: String?, label: String?) {
+        val e = prefs(context).edit()
+        if (dp.isNullOrBlank()) e.remove("wdp_$widgetId").remove("wlabel_$widgetId")
+        else e.putString("wdp_$widgetId", dp).putString("wlabel_$widgetId", label.orEmpty())
+        e.apply()
+    }
+
+    fun channelDp(context: Context, widgetId: Int): String? = prefs(context).getString("wdp_$widgetId", null)?.takeIf { it.isNotBlank() }
+
+    fun channelLabel(context: Context, widgetId: Int): String? = prefs(context).getString("wlabel_$widgetId", null)?.takeIf { it.isNotBlank() }
+
     fun remove(context: Context, widgetId: Int) {
-        prefs(context).edit().remove("w_$widgetId").apply()
+        prefs(context).edit().remove("w_$widgetId").remove("wdp_$widgetId").remove("wlabel_$widgetId").apply()
     }
 }

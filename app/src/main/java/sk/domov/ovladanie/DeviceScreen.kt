@@ -209,7 +209,7 @@ private fun handledDps(spec: LightSpec?, dual: DualSpec?, fryer: FryerSpec?, tem
 internal fun deviceKindTitle(device: Device, values: Map<String, Any>): String {
     if (Gateways.isGateway(device)) return "Brána"
     Sensors.kind(device)?.let { return it.title }
-    LightChannels.detect(device, values)?.let { ml -> return if (ml.channels.size == 2) "Svetlo s dvoma zdrojmi" else "Svetlo s ${ml.channels.size} zdrojmi" }
+    LightChannels.detect(device, values)?.let { ml -> return if (ml.channels.size == 1) "Stmievač" else if (ml.channels.size == 2) "Svetlo s dvoma zdrojmi" else "Svetlo s ${ml.channels.size} zdrojmi" }
     if (Light.detect(values) != null) return "Svetlo"
     if (Light.detectDual(values, device.whiteSwitchDp, device.colourSwitchDp) != null) return "Svetlo s dvoma zdrojmi"
     if (Fryer.detect(values) != null) return "Fritéza"
@@ -299,6 +299,8 @@ private fun DeviceContentInner(device: Device, values: Map<String, Any>, wifiOn:
             enabled = wifiOn,
         ) { send(mapOf(power to !on)) }
     }
+
+    Radar.read(device, values)?.let { RadarCard(it) }
 
     if (template != null) {
         TemplateControls(
@@ -655,6 +657,32 @@ private fun SensorCard(r: SensorReading) {
     }
 }
 
+/**
+ * Radar prítomnosti vo vypínači: len zobrazenie (automatika podľa prítomnosti príde neskôr). Nastavenia radaru
+ * (citlivosť, dosah, oneskorenie) sa menia vo Všetkých hodnotách, ak ich zariadenie hlási.
+ */
+@Composable
+private fun RadarCard(r: RadarReading) {
+    DomovCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconCircle(sensorIcon(SensorKind.MOTION), on = r.present == true, size = 48.dp)
+            Spacer(Modifier.size(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Radar prítomnosti", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(r.title, style = MaterialTheme.typography.titleMedium)
+            }
+        }
+        r.details.forEach { (name, value, dp) ->
+            Text("$name: $value  (DP $dp)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(
+            "Len zobrazenie. Citlivosť, dosah a oneskorenie sa menia vo Všetkých hodnotách (ak ich vypínač hlási).",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 /** Brána: stav, počet podzariadení v appke a diagnostika (surová odpoveď brány na dotaz na podzariadenia). */
 @Composable
 private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
@@ -675,6 +703,28 @@ private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
                 )
             }
         }
+        val context = androidx.compose.ui.platform.LocalContext.current
+        var linkOn by remember { mutableStateOf(GatewayHub.enabled(context)) }
+        var linkStatus by remember { mutableStateOf(GatewayHub.statusText(device)) }
+        LaunchedEffect(device.devId, linkOn) {
+            while (true) {
+                linkStatus = GatewayHub.statusText(device)
+                kotlinx.coroutines.delay(2000)
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Trvalé spojenie s bránou")
+                Text(
+                    if (!linkOn) "Vypnuté – appka sa pýta po jednom krátkym spojením (zmeny vidí až pri obnovení)."
+                    else (linkStatus ?: if (n == 0) "Zapne sa, keď brána bude mať v appke zariadenia" else "Zapne sa, keď je appka otvorená na WiFi") +
+                        ". Len kým je appka otvorená; zmeny z vypínačov a senzorov vidno hneď.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            DomovSwitch(checked = linkOn, onCheckedChange = { linkOn = it; vm.setGatewayLink(it) })
+        }
         Text(
             "Zigbee zariadenia (senzory, zásuvky, žiarovky) sa pridávajú cez Synchronizovať s Tuya cloudom. " +
                 "Ovládajú sa lokálne cez túto bránu, ktorá musí byť v domácej sieti.",
@@ -687,7 +737,10 @@ private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
                 busy = true
                 scope.launch {
                     info = vm.gatewayInfo(device).fold(
-                        onSuccess = { list -> if (list.isEmpty()) "Brána odpovedala, ale zoznam podzariadení neposlala." else list.joinToString("\n\n") },
+                        onSuccess = { list ->
+                            if (list.isEmpty()) "Brána odpovedala, ale zoznam podzariadení neposlala."
+                            else (Gateways.parseSubdevs(list)?.let { Gateways.subdevSummary(device, it) + "\n\n" } ?: "") + list.joinToString("\n\n")
+                        },
                         onFailure = { it.message ?: "Brána neodpovedá" },
                     )
                     busy = false

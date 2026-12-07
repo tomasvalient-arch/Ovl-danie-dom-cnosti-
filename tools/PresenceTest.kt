@@ -228,5 +228,48 @@ fun main() {
     check("notifikáciu služby prekresliť pri zmene textu", shouldPostServiceNotification("Si doma", "Si doma · poistka zapnutá"))
     check("notifikáciu služby zobraziť prvýkrát", shouldPostServiceNotification(null, "Si doma"))
 
+    // M5 (1.69.1): strážca služby
+    check("strážca: vypnutá automatika → zrušiť", PresenceWatchdog.decide(false, true, false) == PresenceWatchdog.Act.STOP)
+    check("strážca: bez domácej siete → zrušiť", PresenceWatchdog.decide(true, false, true) == PresenceWatchdog.Act.STOP)
+    check("strážca: beží → nič", PresenceWatchdog.decide(true, true, true) == PresenceWatchdog.Act.NONE)
+    check("strážca: nebeží → spustiť", PresenceWatchdog.decide(true, true, false) == PresenceWatchdog.Act.RESTART)
+    check("strážca: odstupy 1, 5, 15, 15 min", PresenceWatchdog.retryDelayMs(1) == 60_000L && PresenceWatchdog.retryDelayMs(2) == 300_000L &&
+        PresenceWatchdog.retryDelayMs(3) == 900_000L && PresenceWatchdog.retryDelayMs(9) == 900_000L)
+    check("strážca: upozorniť raz, pri 2. zlyhaní", !PresenceWatchdog.shouldNotify(1) && PresenceWatchdog.shouldNotify(2) && !PresenceWatchdog.shouldNotify(3))
+
+
+    // S4 (1.69.2): história pri opakovaných neúspechoch – deň zlyhaní každých 15 min
+    run {
+        var lastLogged = 0L
+        var logs = 0
+        var restartLogs = 0
+        var t = 0L
+        for (n in 1..96) {
+            if (PresenceWatchdog.shouldLogRestart(n - 1)) restartLogs++
+            if (PresenceWatchdog.shouldLogFailure(n, lastLogged, t)) { logs++; lastLogged = t }
+            t += PresenceWatchdog.retryDelayMs(n)
+        }
+        check("S4: deň zlyhaní = najviac ~26 riadkov (predtým 192)", logs + restartLogs in 3..27)
+        check("S4: prvý a druhý neúspech vždy", PresenceWatchdog.shouldLogFailure(1, 0L, 0L) && PresenceWatchdog.shouldLogFailure(2, 0L, 1L))
+        check("S4: tretí do hodiny nie, po hodine áno", !PresenceWatchdog.shouldLogFailure(3, 1_000L, 1_000L + 59 * 60_000L) && PresenceWatchdog.shouldLogFailure(3, 1_000L, 1_000L + 60 * 60_000L))
+        check("S4: texty", PresenceWatchdog.failureText(1, "X").contains("minútu") && PresenceWatchdog.failureText(7, "X").contains("7. pokus"))
+        check("S4: súhrn po obnovení", PresenceWatchdog.recoveredText(1) == null && PresenceWatchdog.recoveredText(5)!!.contains("po 5"))
+        check("S4: strážca len pri prvom výpadku", PresenceWatchdog.shouldLogRestart(0) && !PresenceWatchdog.shouldLogRestart(3))
+    }
+
+    // S5 (1.69.2): kým služba beží, nepresná kontrola raz za 30 min; spúšťa sa len z presného budíka
+    run {
+        val W = PresenceWatchdog
+        val ok = W.plan(PresenceWatchdog.Act.NONE, firedExact = false, canExact = true)
+        check("S5: beží → nepresne o 30 min, nič nespúšťať", !ok.syncNow && ok.nextMs == 30 * 60_000L && !ok.exact)
+        check("S5: prebudení za deň, kým beží: najviac 48 (predtým 72 presných)", 24 * 60 * 60_000L / W.HEALTHY_MS <= 48)
+        val kick = W.plan(PresenceWatchdog.Act.RESTART, firedExact = false, canExact = true)
+        check("S5: výpadok zistený nepresným budíkom → presný o 5 s, ešte nespúšťať", !kick.syncNow && kick.nextMs == 5_000L && kick.exact)
+        val go = W.plan(PresenceWatchdog.Act.RESTART, firedExact = true, canExact = true)
+        check("S5: z presného budíka → spustiť, ďalšia kontrola presne o 20 min", go.syncNow && go.nextMs == W.INTERVAL_MS && go.exact)
+        check("S5: presné budíky nepovolené → skúsiť hneď", W.plan(PresenceWatchdog.Act.RESTART, firedExact = false, canExact = false).syncNow)
+        check("S5: vypnutá automatika → zrušiť", W.plan(PresenceWatchdog.Act.STOP, true, true).nextMs == null)
+    }
+
     println("PresenceTest: všetko OK")
 }

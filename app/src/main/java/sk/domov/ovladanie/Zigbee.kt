@@ -22,6 +22,8 @@ data class Route(val ip: String, val devId: String, val localKey: String, val ve
 object Gateways {
     @Volatile private var gateways: Map<String, Device> = emptyMap()
     @Volatile private var children: Map<String, Int> = emptyMap()
+    /** "devId brány|cid" -> podzariadenie (na priradenie hlásení z trvalého spojenia). */
+    @Volatile private var byCid: Map<String, Device> = emptyMap()
 
     /** Kategórie Tuya brán (Zigbee, viacmódová). Brána sa pozná aj podľa toho, že má podzariadenia. */
     val CATEGORIES = setOf("wg2", "wfcon")
@@ -31,7 +33,14 @@ object Gateways {
         val counts = HashMap<String, Int>()
         devices.filter { it.isSub }.forEach { counts[it.gatewayId] = (counts[it.gatewayId] ?: 0) + 1 }
         children = counts
+        byCid = devices.filter { it.isSub }.associateBy { it.gatewayId + "|" + it.cid }
     }
+
+    /** Podzariadenie brány [gatewayDevId] s daným [cid], alebo null. */
+    fun childOf(gatewayDevId: String, cid: String): Device? = if (cid.isEmpty()) null else byCid["$gatewayDevId|$cid"]
+
+    /** Podzariadenia jednej brány. */
+    fun childrenOf(gatewayDevId: String): List<Device> = byCid.values.filter { it.gatewayId == gatewayDevId }
 
     /** Je to brána (má kategóriu brány alebo za ňou sú podzariadenia v appke)? */
     fun isGateway(d: Device): Boolean =
@@ -54,6 +63,62 @@ object Gateways {
         if (gw.ip.isBlank()) throw IOException("Brána „${gw.name}“ nemá IP adresu. Nájdi ju v sieti (Hľadať v sieti).")
         if (gw.localKey.length != 16) throw IOException("Brána „${gw.name}“ nemá local key. Spusti Synchronizovať s Tuya cloudom.")
         return Route(gw.ip, gw.devId, gw.localKey, gw.version, d.cid)
+    }
+
+    /** Brány, s ktorými sa oplatí držať trvalé spojenie: majú v appke podzariadenia, IP adresu a local key. */
+    fun linkTargets(devices: List<Device>): List<Device> {
+        val withChildren = devices.filter { it.isSub }.map { it.gatewayId }.toSet()
+        return devices.filter { !it.isSub && it.devId in withChildren && it.ip.isNotBlank() && it.localKey.length == 16 }
+    }
+
+    /** Hlásenie brány často nesie len zmenené hodnoty: doplní ich do posledného známeho stavu (zoradené podľa DP). */
+    fun mergePush(old: Map<String, Any>, dps: Map<String, Any>): Map<String, Any> {
+        val out = HashMap<String, Any>(old)
+        out.putAll(dps)
+        return out.toSortedMap(compareBy<String>({ it.toIntOrNull() ?: Int.MAX_VALUE }, { it }))
+    }
+
+    /** Odpoveď brány na zoznam podzariadení: online a offline cid (tinytuya subdev_online_stat_query). */
+    data class SubdevList(val online: List<String>, val offline: List<String>) {
+        val all: List<String> get() = (online + offline).distinct()
+    }
+
+    private val SUBDEV_ARRAY = Regex("\"(online|offline)\"\\s*:\\s*\\[([^\\]]*)\\]")
+    private val QUOTED = Regex("\"([^\"]+)\"")
+
+    /** Vyberie cid z odpovedí brány (môže ich byť viac, spojí ich); null = odpoveď nemá tvar zoznamu podzariadení. */
+    fun parseSubdevs(texts: List<String>): SubdevList? {
+        val online = LinkedHashSet<String>()
+        val offline = LinkedHashSet<String>()
+        var found = false
+        for (t in texts) {
+            for (m in SUBDEV_ARRAY.findAll(t)) {
+                found = true
+                val ids = QUOTED.findAll(m.groupValues[2]).map { it.groupValues[1] }
+                if (m.groupValues[1] == "online") online += ids else offline += ids
+            }
+        }
+        if (!found) return null
+        offline.removeAll(online)
+        return SubdevList(online.toList(), offline.toList())
+    }
+
+    /**
+     * Zhrnutie zoznamu podzariadení pre detail brány: koľko je online / offline, ktoré offline zariadenia sú v appke
+     * a koľko spárovaných zariadení v appke chýba (nové v Smart Life → pridať cez Synchronizovať s Tuya cloudom).
+     */
+    fun subdevSummary(gw: Device, list: SubdevList): String {
+        val known = childrenOf(gw.devId).associateBy { it.cid }
+        val lines = ArrayList<String>()
+        lines += "Brána hlási ${list.all.size} podzariadení: ${list.online.size} online, ${list.offline.size} offline."
+        val offKnown = list.offline.mapNotNull { known[it]?.name }
+        if (offKnown.isNotEmpty()) lines += "Offline (vybité, mimo dosahu alebo spí): " + offKnown.joinToString(", ")
+        val missing = list.all.filter { it !in known }
+        if (missing.isNotEmpty()) lines += "V appke chýba ${missing.size}: " + missing.joinToString(", ") { TechInfo.maskId(it) } +
+            ". Pridaj ich cez Nastavenia → Synchronizovať s Tuya cloudom."
+        val gone = known.keys.filter { it !in list.all }
+        if (gone.isNotEmpty()) lines += "Brána nepozná: " + gone.mapNotNull { known[it]?.name }.joinToString(", ") + " (odpárované alebo iné cid)."
+        return lines.joinToString("\n")
     }
 
     /** Podzariadenia jednej brány sa nikdy nepýtajú naraz (brána spojenia zvláda po jednom). */
@@ -149,8 +214,19 @@ object Sensors {
     )
 
     /** Druh senzora, alebo null, ak to nie je senzor. Nepotrebuje hodnoty, takže funguje aj pred prvým načítaním. */
+    /** Kódy vypínačov, ktoré sa dajú ovládať (switch, switch_1…, switch_led, switch_led_1…). */
+    private val CONTROL_SWITCH = Regex("^(switch|switch_\\d+|switch_led|switch_led_\\d+|led_switch)$")
+
+    /**
+     * Má zariadenie vypínač, ktorý sa dá ovládať? Napr. nástenný vypínač so zabudovaným radarom prítomnosti
+     * (presence_state) nie je senzor: vypínače sa ovládajú normálne a prítomnosť sa len zobrazí (pozri [Radar]).
+     */
+    fun hasControlSwitch(d: Device): Boolean =
+        d.schema.values.any { it.type == DpType.BOOLEAN && CONTROL_SWITCH.matches(it.code.lowercase(Locale.ROOT)) }
+
     fun kind(d: Device): SensorKind? {
         if (d.schema.isNotEmpty()) {
+            if (hasControlSwitch(d)) return null
             val codes = HashSet<String>()
             for (s in d.schema.values) codes.add(s.code.lowercase(Locale.ROOT))
             // poradie v CODE_KIND rozhoduje, keď má zariadenie viac druhov (napr. pohyb aj teplota: berie sa pohyb)
@@ -292,4 +368,70 @@ object Sensors {
 
     /** Hodnoty (DP), ktoré sa pri senzore nikdy neposielajú (celé zariadenie je len na čítanie). */
     fun readOnly(d: Device): Boolean = isSensor(d)
+}
+
+/** Radar prítomnosti v inom zariadení (napr. nástenný vypínač s 6 m radarom) pripravený na zobrazenie. */
+data class RadarReading(
+    /** true = niekto je v miestnosti, false = nikto, null = zariadenie zatiaľ nenahlásilo. */
+    val present: Boolean?,
+    /** Číslo hodnoty (DP) prítomnosti. */
+    val presenceDp: String,
+    /** Nastavenia a merania radaru: (názov, text hodnoty, DP), napr. („Citlivosť radaru“, „5“, „102“). */
+    val details: List<Triple<String, String, String>>,
+) {
+    val title: String get() = when (present) {
+        true -> "Niekto je v miestnosti"
+        false -> "Nikto"
+        null -> "Čakám na hodnoty radaru"
+    }
+}
+
+/**
+ * Radar prítomnosti, ktorý je súčasťou ovládaného zariadenia (vypínač, svetlo). Len zobrazenie – automatika podľa
+ * prítomnosti príde neskôr. Kódy sa podľa výrobcu líšia, preto sa skúša viac názvov; DP sa berú z popisu z cloudu.
+ * Samostatný senzor prítomnosti (kategória hps, bez vypínača) rieši [Sensors].
+ */
+object Radar {
+    val PRESENCE = listOf("presence_state", "human_presence", "presence", "pir_state", "occupancy")
+    val SENSITIVITY = listOf("sensitivity", "radar_sensitivity", "presence_sensitivity", "motion_sensitivity", "sensitivity_value")
+    val FAR = listOf("far_detection", "detection_distance", "radar_range", "maximum_range", "detect_range", "distance_max")
+    val NEAR = listOf("near_detection", "minimum_range", "distance_min")
+    val DELAY = listOf("none_delay", "fading_time", "presence_delay", "presence_time", "hold_time", "delay_time")
+    val ILLUMINANCE = listOf("illuminance_value", "illuminance", "illum", "lux_value")
+    val TARGET = listOf("target_dis_closest", "target_distance", "dis_current", "distance")
+
+    private fun dpOf(d: Device, codes: List<String>): String? = codes.firstNotNullOfOrNull { Schema.dpOf(d.schema, it) }
+
+    /** Hodnota prítomnosti: „presence“ / „none“, true / false, 1 / 0, „pir“. */
+    fun isPresent(v: Any?): Boolean? = when (v) {
+        is Boolean -> v
+        is Number -> v.toInt() != 0
+        is String -> when (v.trim().lowercase(Locale.ROOT)) {
+            "presence", "present", "people", "motion", "move", "pir", "1", "true", "occupied", "someone" -> true
+            "none", "nobody", "no_one", "unoccupied", "0", "false", "empty" -> false
+            else -> null
+        }
+        else -> null
+    }
+
+    /** Radar v zariadení, ktoré nie je senzor; null = zariadenie radar nemá (alebo je to samostatný senzor). */
+    fun read(d: Device, values: Map<String, Any>): RadarReading? {
+        if (d.schema.isEmpty() || Sensors.isSensor(d)) return null
+        val dp = dpOf(d, PRESENCE) ?: return null
+        val details = ArrayList<Triple<String, String, String>>()
+        for (codes in listOf(TARGET, ILLUMINANCE, SENSITIVITY, NEAR, FAR, DELAY)) {
+            val x = dpOf(d, codes) ?: continue
+            val v = values[x] ?: continue
+            val s = d.schema[x]
+            details += Triple(Schema.label(s?.code ?: x), Schema.format(s, v), x)
+        }
+        return RadarReading(isPresent(values[dp]), dp, details)
+    }
+
+    /** Krátky dodatok na dlaždicu: „prítomnosť“ / „nikto“, alebo null. */
+    fun tileSuffix(r: RadarReading): String? = when (r.present) {
+        true -> "prítomnosť"
+        false -> "nikto"
+        null -> null
+    }
 }

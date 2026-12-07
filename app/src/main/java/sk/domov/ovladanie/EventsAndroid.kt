@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import java.time.LocalDate
@@ -65,14 +66,23 @@ object EventsStore {
         prefs(c).edit().putString(KEY_FIRED, Events.firedToJson(fired)).apply()
     }
 
+    /** Dá sa udalosť uložiť? Úprava vždy; nová len kým kalendár nemá [Events.MAX_EVENTS] udalostí. */
+    fun canSave(c: Context, id: String): Boolean {
+        val list = all(c)
+        return list.any { it.id == id } || list.count { !it.deleted } < Events.MAX_EVENTS
+    }
+
+    const val FULL_MESSAGE = "Kalendár je plný (${Events.MAX_EVENTS} udalostí). Zmaž staré udalosti a skús to znova."
+
     /** Pridá alebo upraví udalosť (podľa id) a nastaví budík. Vráti aktuálny zoznam. */
     @Synchronized
     fun save(c: Context, e: EventItem): List<EventItem> {
         val list = all(c)
         val live = list.count { !it.deleted }
+        // plný kalendár: nová udalosť sa neuloží – a ani sa nepošle ostatným (do 1.68.2 sa poslala, hoci tu nebola)
+        if (list.none { it.id == e.id } && live >= Events.MAX_EVENTS) return list.filter { !it.deleted }
         val next = when {
             list.any { it.id == e.id } -> list.map { if (it.id == e.id) e else it }
-            live >= Events.MAX_EVENTS -> list
             else -> list + e
         }
         write(c, pruneOld(next), Events.afterSave(fired(c), e, LocalDateTime.now(), timeOfDay(c)))
@@ -196,6 +206,7 @@ object EventReminders {
         )
         val open = PendingIntent.getActivity(
             c, 0, Intent(c, MainActivity::class.java)
+                .setData(MainActivity.openUri("events"))
                 .putExtra(MainActivity.EXTRA_PAGE, "events")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -226,6 +237,7 @@ object EventReminders {
         )
         val open = PendingIntent.getActivity(
             c, 0, Intent(c, MainActivity::class.java)
+                .setData(MainActivity.openUri("events"))
                 .putExtra(MainActivity.EXTRA_PAGE, "events")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -265,12 +277,22 @@ object EventReminders {
         }
         val at = Calendar.nextAlarm(events, LocalDateTime.now(), EventsStore.timeOfDay(c))
             .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(c))
+        // pripomienky „X minút vopred“: presný budík, ak ho Android dovolí (USE_EXACT_ALARM / SCHEDULE_EXACT_ALARM);
+        // neexaktný budík v Doze Android zoskupuje a posúva aj o desiatky minút (do 1.68.2 len ten)
+        val exactOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+        try {
+            if (exactOk) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        } catch (_: SecurityException) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        }
     }
 }
 
 class EventsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        EventReminders.check(context)
+        // čítanie udalostí a oznámenia mimo hlavného vlákna (M12); goAsync drží proces do konca aj s widgetom
+        val app = context.applicationContext
+        Bg.receiver(goAsync()) { EventReminders.check(app) }
     }
 }

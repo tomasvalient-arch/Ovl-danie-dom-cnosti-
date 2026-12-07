@@ -220,6 +220,127 @@ object Calendar {
     }
 
     /**
+     * Voľby opakovania vo formulári. 1.69.6: jeden výber „Opakovať“ s jednoduchými názvami; CUSTOM = „Každých N dní“
+     * (jednotku týždne/mesiace/roky mení až „Ďalšie možnosti“). Uložené pravidlo ([Repeat], pole rp) je rovnaké ako v 1.69.5.
+     */
+    enum class RepeatKind(val label: String) {
+        NONE("Nie"), DAY("Každý deň"), WEEK("Každý týždeň"), MONTH("Každý mesiac"), YEAR("Každý rok"), CUSTOM("Každých N dní")
+    }
+
+    /** Stav časti „Opakovanie“ vo formulári (do rememberSaveable sa ukladá po poliach). */
+    data class RepeatForm(
+        val kind: RepeatKind = RepeatKind.NONE,
+        val every: Int = 2,
+        /** Jednotka pri „Každých N …“ – predvolene dni (1.69.6). */
+        val unit: RepeatUnit = RepeatUnit.DAY,
+        val weekdays: List<Int> = emptyList(),
+        val until: LocalDate? = null,
+    )
+
+    /** Formulár z uloženej udalosti. Staré „každý rok“ = Ročne; „každý 1“ = jednoduchá voľba, inak Vlastné. */
+    fun repeatForm(e: EventItem?): RepeatForm {
+        if (e == null) return RepeatForm()
+        val r = Events.rule(e)
+        if (r == null) return RepeatForm(kind = if (e.yearly || e.birthday) RepeatKind.YEAR else RepeatKind.NONE)
+        val kind = if (r.every != 1) RepeatKind.CUSTOM else when (r.unit) {
+            RepeatUnit.DAY -> RepeatKind.DAY
+            RepeatUnit.WEEK -> RepeatKind.WEEK
+            RepeatUnit.MONTH -> RepeatKind.MONTH
+            RepeatUnit.YEAR -> RepeatKind.YEAR
+        }
+        return RepeatForm(kind, if (r.every != 1) r.every else 2, r.unit, r.weekdays, r.until)
+    }
+
+    /**
+     * Pravidlo z formulára. Ročne bez dátumu „do“ = staré „každý rok“ (null + yearly) – presne ako doteraz, aj pre starší telefón.
+     * Týždeň s jediným dňom začiatku sa uloží bez zoznamu dní; „do“ pred začiatkom = do začiatku.
+     */
+    fun repeatFrom(f: RepeatForm, start: LocalDate): Repeat? {
+        val (unit, every) = when (f.kind) {
+            RepeatKind.NONE -> return null
+            RepeatKind.DAY -> RepeatUnit.DAY to 1
+            RepeatKind.WEEK -> RepeatUnit.WEEK to 1
+            RepeatKind.MONTH -> RepeatUnit.MONTH to 1
+            RepeatKind.YEAR -> RepeatUnit.YEAR to 1
+            RepeatKind.CUSTOM -> f.unit to f.every.coerceIn(1, Repeat.MAX_EVERY)
+        }
+        val until = f.until?.let { if (it.isBefore(start)) start else it }
+        if (unit == RepeatUnit.YEAR && every == 1 && until == null) return null
+        val wd = if (unit == RepeatUnit.WEEK) f.weekdays.filter { it in 1..7 }.distinct().sorted()
+            .takeIf { it.isNotEmpty() && it != listOf(start.dayOfWeek.value) } ?: emptyList() else emptyList()
+        return Repeat(unit, every, wd, until)
+    }
+
+    /** Je pri voľbe [f] udalosť „každý rok“ (yearly pre starší telefón)? */
+    fun repeatYearly(f: RepeatForm): Boolean = f.kind == RepeatKind.YEAR || (f.kind == RepeatKind.CUSTOM && f.unit == RepeatUnit.YEAR)
+
+    /** Text voľby v zozname „Opakovať“; pri „Každých N“ s aktuálnym N a jednotkou („Každé 2 týždne“). */
+    fun repeatOptionLabel(kind: RepeatKind, every: Int, unit: RepeatUnit): String =
+        if (kind != RepeatKind.CUSTOM) kind.label else everyPrefix(every) + " $every " + unitWord(unit, every)
+
+    /** „Každý“ / „Každé“ / „Každých“ podľa čísla. */
+    fun everyPrefix(n: Int): String = if (n == 1) "Každý" else if (n in 2..4) "Každé" else "Každých"
+
+    /**
+     * „Ďalšie možnosti“ sú otvorené hneď, ak ich udalosť používa: vybrané dni v týždni, dátum „do“
+     * alebo „každých N“ inej jednotky ako dni (napr. udalosť z 1.69.5 „každé 2 týždne po, pi do …“).
+     */
+    fun repeatAdvanced(f: RepeatForm): Boolean = f.kind != RepeatKind.NONE &&
+        (f.until != null || (isWeekly(f) && f.weekdays.isNotEmpty()) || (f.kind == RepeatKind.CUSTOM && f.unit != RepeatUnit.DAY))
+
+    /** Týždenné opakovanie (dni v týždni majú zmysel). */
+    fun isWeekly(f: RepeatForm): Boolean = f.kind == RepeatKind.WEEK || (f.kind == RepeatKind.CUSTOM && f.unit == RepeatUnit.WEEK)
+
+    private val WD_ACC = listOf("pondelok", "utorok", "stredu", "štvrtok", "piatok", "sobotu", "nedeľu")
+
+    private fun numDate(d: LocalDate) = "${d.dayOfMonth}. ${d.monthValue}. ${d.year}"
+
+    /**
+     * Jeden krátky riadok pod „Opakovať“ (len keď sa opakuje): „Pripomenie každý utorok od 1. 12. 2026“,
+     * „Opakuje sa každú stredu a piatok od …“, „… každý mesiac 31. dňa (v kratšom mesiaci posledný deň) …“.
+     * „Pripomenie“ len keď príde pripomienka v deň výskytu ([sameDayReminder]); inak „Opakuje sa“.
+     * Starý „každý rok“ (bez rp) nemá „od“ – rok začiatku sa neukladá.
+     */
+    fun repeatSummary(f: RepeatForm, start: LocalDate, sameDayReminder: Boolean): String? {
+        if (f.kind == RepeatKind.NONE) return null
+        val rule = repeatFrom(f, start)
+        val unit = rule?.unit ?: RepeatUnit.YEAR
+        val n = rule?.every ?: 1
+        val first = rule?.let { Recur.next(start, it, start) } ?: start
+        val what = when (unit) {
+            RepeatUnit.DAY -> if (n == 1) "každý deň" else everyPrefix(n).lowercase() + " $n " + unitWord(unit, n)
+            RepeatUnit.WEEK -> {
+                val days = rule!!.weekdays.ifEmpty { listOf(first.dayOfWeek.value) }.sorted()
+                val names = days.map { WD_ACC[it - 1] }
+                val list = if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " a " + names.last()
+                if (n == 1) (if (days.first() in setOf(3, 6, 7)) "každú " else "každý ") + list
+                else everyPrefix(n).lowercase() + " $n " + unitWord(unit, n) + " v " + list
+            }
+            RepeatUnit.MONTH -> (if (n == 1) "každý mesiac" else everyPrefix(n).lowercase() + " $n " + unitWord(unit, n)) +
+                " ${start.dayOfMonth}. dňa" + if (start.dayOfMonth > 28) " (v kratšom mesiaci posledný deň)" else ""
+            RepeatUnit.YEAR -> (if (n == 1) "každý rok" else everyPrefix(n).lowercase() + " $n " + unitWord(unit, n)) +
+                " " + Events.dateText(start)
+        }
+        val from = if (rule != null) " od ${numDate(first)}" else ""
+        val until = rule?.until?.let { " do ${numDate(it)}" } ?: ""
+        return (if (sameDayReminder) "Pripomenie " else "Opakuje sa ") + what + from + until
+    }
+
+    /** Nadpis pripomienky: pri opakovaní je jasné, že platí pre každý výskyt. */
+    fun remindTitle(repeating: Boolean): String = if (repeating) "Pripomienka (pri každom opakovaní)" else "Pripomienka"
+
+    /** Text čipu dennej pripomienky: „V ten deň“, „1 deň vopred“, „1 týždeň vopred“. */
+    fun offsetChip(off: Int): String = Events.offsetPhrase(off).replaceFirstChar { it.uppercase() }
+
+    /** Jednotka pri „Vlastné“ v správnom tvare: „dní“, „týždne“, „mesiacov“… */
+    fun unitWord(u: RepeatUnit, n: Int): String = when (u) {
+        RepeatUnit.DAY -> if (n == 1) "deň" else if (n in 2..4) "dni" else "dní"
+        RepeatUnit.WEEK -> if (n == 1) "týždeň" else if (n in 2..4) "týždne" else "týždňov"
+        RepeatUnit.MONTH -> if (n == 1) "mesiac" else if (n in 2..4) "mesiace" else "mesiacov"
+        RepeatUnit.YEAR -> if (n == 1) "rok" else if (n in 2..4) "roky" else "rokov"
+    }
+
+    /**
      * Najbližší čas pripomienky pre udalosť s konkrétnym časom ([remindMin] >= 0, nie celý deň).
      * Ročné udalosti po tohtoročnom výskyte skúšajú budúci rok.
      */
@@ -229,13 +350,17 @@ object Calendar {
             val start = occ.atTime(LocalTime.of((e.startMin / 60).coerceIn(0, 23), (e.startMin % 60).coerceIn(0, 59)))
             return start.minusMinutes(e.remindMin.toLong())
         }
-        val occ = Events.occurrence(e, now.toLocalDate()) ?: return null
-        val first = at(occ)
-        if (first.isAfter(now)) return first
-        if (!e.yearly) return null
-        val next = Events.occurrence(e, occ.plusDays(1)) ?: return null
-        val second = at(next)
-        return second.takeIf { it.isAfter(now) }
+        // opakovaná udalosť: prvý výskyt, ktorého pripomienka je ešte pred nami (pri dennom opakovaní a „1 deň vopred“
+        // je to zajtrajší výskyt); jednorazová len jej jediný výskyt
+        var from = now.toLocalDate()
+        repeat(8) {
+            val occ = Events.occurrence(e, from) ?: return null
+            val t = at(occ)
+            if (t.isAfter(now)) return t
+            if (!Events.repeats(e)) return null
+            from = occ.plusDays(1)
+        }
+        return null
     }
 
     fun nextTimed(events: List<EventItem>, now: LocalDateTime): LocalDateTime? =
@@ -256,9 +381,9 @@ object Calendar {
         for (e in events) {
             if (e.deleted || e.startMin < 0 || e.remindMin < 0) continue
             val today = now.toLocalDate()
-            val candidates = ArrayList<LocalDate>()
-            Events.occurrence(e, today.minusDays(1))?.let { candidates += it }
-            Events.occurrence(e, today)?.let { if (it !in candidates) candidates += it }
+            // výskyty od včera (dobehnutie do 3:00) po deň, na ktorý môže dnes pripadnúť pripomienka vopred
+            val ahead = (e.remindMin / (24 * 60)).toLong() + 1
+            val candidates = Events.occurrencesBetween(e, today.minusDays(1), today.plusDays(ahead), max = 16)
             for (occ in candidates) {
                 val start = occ.atTime(LocalTime.of((e.startMin / 60).coerceIn(0, 23), (e.startMin % 60).coerceIn(0, 59)))
                 val at = start.minusMinutes(e.remindMin.toLong())
@@ -282,6 +407,35 @@ object Calendar {
     /** Prečo sa formulár ešte nemá zapísať. Iné polia (časy, pripomienka, skryté „pre koho“) uloženie neblokujú. */
     enum class EventFormIssue { NONE, NEED_NAME }
 
+    /**
+     * Druh vo formulári (1.69.7). Uložené typy sú len Udalosť a Narodeniny – Meniny nie sú samostatný záznam
+     * (patria k narodeninám ako druhý dátum). Výročie ani iný typ v dátach nie je.
+     */
+    enum class EventType(val label: String) {
+        EVENT("Udalosť"),
+        BIRTHDAY("Narodeniny"),
+    }
+
+    fun eventType(e: EventItem?): EventType = if (e?.birthday == true) EventType.BIRTHDAY else EventType.EVENT
+
+    /** Text v riadku Typ; pri odvodených meninách (neukladajú sa samy) „Meniny“. */
+    fun typeLabel(e: EventItem?, type: EventType = eventType(e)): String =
+        if (e?.isMeniny == true) "Meniny" else type.label
+
+    /** Zmena typa pri úprave: odvodené meniny patria k narodeninám, typ sa nedá zmeniť. */
+    fun typeLocked(e: EventItem?): Boolean = e?.isMeniny == true
+
+    fun typeLockNote(e: EventItem?): String? =
+        if (e?.isMeniny == true)
+            "Tieto meniny patria k narodeninám. Typ sa tu meniť nedá — uprav narodeniny tejto osoby."
+        else null
+
+    /** Prepnúť typ: názov a dátum ostávajú. Pri narodeninách vždy celý deň a každý rok (opakovanie sa pri zápise ignoruje). */
+    fun draftWithType(d: EventDraft, type: EventType): EventDraft = when (type) {
+        EventType.BIRTHDAY -> d.copy(birthday = true, allDay = true, yearly = true)
+        EventType.EVENT -> d.copy(birthday = false)
+    }
+
     /** Stav formulára Nová / Upraviť udalosť (bez Androidu, testovateľné). */
     data class EventDraft(
         val name: String,
@@ -303,6 +457,8 @@ object Calendar {
         val selectedIds: Set<String> = emptySet(),
         val legacyPartner: Boolean = false,
         val existingOwnerId: String? = null,
+        /** 1.69.5: opakovanie (pri narodeninách sa ignoruje – vždy každý rok). */
+        val repeat: RepeatForm? = null,
     )
 
     fun formIssue(draft: EventDraft): EventFormIssue =
@@ -325,6 +481,12 @@ object Calendar {
             owner,
             people,
         )
+        // [EventDraft.repeat] null = starý formulár (len prepínač „každý rok“)
+        val rule = if (draft.birthday) null else draft.repeat?.let { repeatFrom(it, draft.date) }
+        val yearly = draft.birthday || if (draft.repeat != null) repeatYearly(draft.repeat) else draft.yearly
+        // začiatok = prvý skutočný výskyt (napr. začiatok v stredu, opakovanie len v pondelok → najbližší pondelok),
+        // aby starší telefón, ktorý vidí len jednorazovú udalosť, ukázal skutočný deň
+        val date = rule?.let { Recur.next(draft.date, it, draft.date) } ?: draft.date
         return EventItem(
             id = id,
             name = Events.clean(draft.name),
@@ -332,12 +494,13 @@ object Calendar {
             year = when {
                 draft.birthday && draft.yearKnown -> draft.birthYear
                 draft.birthday -> 0
-                draft.yearly -> 0
-                else -> draft.date.year
+                rule != null -> date.year
+                yearly -> 0
+                else -> date.year
             },
-            month = draft.date.monthValue,
-            day = draft.date.dayOfMonth,
-            yearly = draft.birthday || draft.yearly,
+            month = date.monthValue,
+            day = date.dayOfMonth,
+            yearly = yearly,
             offsets = if (draft.allDay || draft.birthday) draft.offsets.distinct().sortedDescending() else emptyList(),
             meninyMonth = if (draft.birthday && draft.meninyOn) draft.meninyMonth else 0,
             meninyDay = if (draft.birthday && draft.meninyOn) draft.meninyDay else 0,
@@ -351,6 +514,7 @@ object Calendar {
             remindMin = if (draft.allDay || draft.birthday) -1 else draft.remindMin,
             deviceId = myId,
             audienceIds = aids,
+            repeat = rule,
         )
     }
 }

@@ -68,20 +68,41 @@ object PresenceStore {
         prefs(context).edit().putString("status", s.toJson().toString()).apply()
     }
 
-    data class Entry(val time: Long, val text: String)
+    /** [others] = doplnok o ostatných členoch domácnosti (1.69.15): ukladá sa zvlášť, aby sa dal pri skrytí stavu ostatných vynechať. */
+    data class Entry(val time: Long, val text: String, val others: String? = null)
 
-    fun history(context: Context): List<Entry> = try {
+    private fun rawHistory(context: Context): List<Entry> = try {
         val a = JSONArray(prefs(context).getString("history", "[]"))
-        (0 until a.length()).map { a.getJSONObject(it) }.map { Entry(it.optLong("t"), it.optString("m")) }
+        (0 until a.length()).map { a.getJSONObject(it) }.map { Entry(it.optLong("t"), it.optString("m"), it.optString("o").ifBlank { null }) }
     } catch (e: Exception) {
         emptyList()
     }
 
+    /** Skrýva sa teraz stav ostatných členov domácnosti? Podľa vlastného stavu tohto telefónu (HousePresence.othersHidden). */
+    fun othersHidden(context: Context, now: Long = System.currentTimeMillis()): Boolean = runCatching {
+        val cfg = config(context)
+        val st = status(context)
+        HousePresence.othersHidden(cfg.enabled && cfg.home != null, st.state, st.since, now)
+    }.getOrDefault(false)
+
+    /**
+     * História na zobrazenie. Kým je stav ostatných skrytý (tento telefón je 12 h a viac mimo domu), vynechá riadky o tom, či je niekto
+     * doma, a doplnok „Jana nie je doma …“ z odchodu. Uložené zápisy ostanú, po návrate domov sa ukážu znova.
+     */
+    fun history(context: Context): List<Entry> {
+        val raw = rawHistory(context)
+        val hide = othersHidden(context)
+        return raw.filterNot { hide && HousePresence.isOthersLine(it.text) }
+            .map { if (it.others == null) it else Entry(it.time, if (hide) it.text else it.text + " " + it.others) }
+    }
+
     @Synchronized
-    fun log(context: Context, text: String) {
-        val list = listOf(Entry(System.currentTimeMillis(), text)) + history(context)
+    fun log(context: Context, text: String, others: String? = null) {
+        val list = listOf(Entry(System.currentTimeMillis(), text, others)) + rawHistory(context)
         val a = JSONArray()
-        list.take(MAX_HISTORY).forEach { a.put(JSONObject().put("t", it.time).put("m", it.text)) }
+        list.take(MAX_HISTORY).forEach {
+            a.put(JSONObject().put("t", it.time).put("m", it.text).apply { if (it.others != null) put("o", it.others) })
+        }
         prefs(context).edit().putString("history", a.toString()).apply()
     }
 
@@ -251,7 +272,8 @@ object PresenceActions {
      * Odchod: vypne vybrané zariadenia cez Tuya cloud (telefón už nie je na domácej WiFi, ide cez mobilné dáta).
      * Pri výpadku internetu to skúsi ešte dvakrát.
      */
-    suspend fun depart(context: Context, manual: Boolean, prefix: String? = null): String = withContext(Dispatchers.IO) {
+    /** [household] = doplnok o ostatných členoch domácnosti (1.69.14, HousePresence.departNote), pridá sa na koniec správy. */
+    suspend fun depart(context: Context, manual: Boolean, prefix: String? = null, household: String? = null): String = withContext(Dispatchers.IO) {
         lock.withLock {
             val cfg = PresenceStore.config(context)
             val prefix = prefix ?: if (manual) "Test odchodu" else "Odišiel si"
@@ -259,20 +281,25 @@ object PresenceActions {
             val ids = AutoDevices.departIds(cfg, all, cached(context))
             val targets = all.filter { it.id in ids }
             if (targets.isEmpty()) {
-                return@withLock "$prefix – nie je vybraté žiadne zariadenie na vypnutie.".also { PresenceStore.log(context, it) }
+                val base = "$prefix – nie je vybraté žiadne zariadenie na vypnutie."
+                PresenceStore.log(context, base, household)
+                return@withLock base + (household?.let { " $it" } ?: "")
             }
             val guarded = if (cfg.guardEnabled) targets.filter { it.id in cfg.guardIds }.map { it.name } else emptyList()
             val cloud = CloudStore(context).load()
             if (cloud == null || !cloud.isComplete) {
                 val names = targets.map { it.name }.filter { it !in guarded }
-                val msg = buildString {
+                val core = buildString {
                     append("$prefix – Tuya cloud nie je nastavený.")
                     if (names.isNotEmpty()) append(" Nepodarilo sa zhasnúť: ${names.joinToString()}.")
                     if (guarded.isNotEmpty()) append(" Poistka vypne do ${cfg.guardSeconds / 60} min: ${guarded.joinToString()}.")
                 }
-                PresenceStore.log(context, msg)
-                if (names.isNotEmpty()) PresenceNotify.event(context, "Nepodarilo sa zhasnúť", msg, kind = PresenceNotify.Kind.FAILED)
-                else if (!manual && cfg.notifyDone) PresenceNotify.event(context, PresenceNotify.departTitle(context, prefix), msg)
+                val msg = core + (household?.let { " $it" } ?: "")
+                PresenceStore.log(context, core, household)
+                // 1.69.15: doplnok o ostatných členoch sa z notifikácie po 12 h sám stratí (vtedy už stav ostatných neukazujeme)
+                val expire = if (household != null) HousePresence.HIDE_AFTER_AWAY_MS else null
+                if (names.isNotEmpty()) PresenceNotify.event(context, "Nepodarilo sa zhasnúť", msg, kind = PresenceNotify.Kind.FAILED, expireMs = expire)
+                else if (!manual && cfg.notifyDone) PresenceNotify.event(context, PresenceNotify.departTitle(context, prefix), msg, expireMs = expire)
                 return@withLock msg
             }
             val client = TuyaCloudClient(cloud)
@@ -307,7 +334,7 @@ object PresenceActions {
             // overenie rizikových zariadení (fritéza, ohrievač…): ak sa niečo zaplo, hneď Stop / vypnúť a varovať
             val warnings = verifyCloud(client, checks)
             val lights = ok.isNotEmpty() && ok.all { AutoDevices.kind(it, StateCache.load(context, it.id) ?: emptyMap()) == AutoKind.LIGHT }
-            val msg = buildString {
+            val core = buildString {
                 append(prefix)
                 if (ok.isNotEmpty()) append(if (lights) " – zhaslo ${countText(ok.size, true)}" else " – vypnuté ${countText(ok.size, false)}")
                     .append(": ").append(ok.joinToString { it.name })
@@ -316,12 +343,15 @@ object PresenceActions {
                 if (ok.isEmpty() && failed.isEmpty()) append(" – nebolo čo vypnúť")
                 if (skipped.isNotEmpty()) append(". Preskočené: ").append(skipped.entries.joinToString { "${it.key} (${it.value})" })
                 append('.')
-                warnings.forEach { append(" POZOR: ").append(it) }
             }
-            PresenceStore.log(context, msg)
-            if (warnings.isNotEmpty()) PresenceNotify.event(context, "Pozor – skontroluj spotrebič", msg, kind = PresenceNotify.Kind.WARNING)
-            else if (failed.isNotEmpty()) PresenceNotify.event(context, "Nepodarilo sa zhasnúť", msg, kind = PresenceNotify.Kind.FAILED)
-            else if (!manual && cfg.notifyDone) PresenceNotify.event(context, PresenceNotify.departTitle(context, prefix), msg)
+            val warn = warnings.joinToString("") { " POZOR: $it" }
+            val msg = core + (household?.let { " $it" } ?: "") + warn
+            // 1.69.15: doplnok o ostatných členoch je v histórii zvlášť (pri skrytí stavu ostatných sa vynechá) a v notifikácii na 12 h
+            PresenceStore.log(context, core + warn, household)
+            val expire = if (household != null) HousePresence.HIDE_AFTER_AWAY_MS else null
+            if (warnings.isNotEmpty()) PresenceNotify.event(context, "Pozor – skontroluj spotrebič", msg, kind = PresenceNotify.Kind.WARNING, expireMs = expire)
+            else if (failed.isNotEmpty()) PresenceNotify.event(context, "Nepodarilo sa zhasnúť", msg, kind = PresenceNotify.Kind.FAILED, expireMs = expire)
+            else if (!manual && cfg.notifyDone) PresenceNotify.event(context, PresenceNotify.departTitle(context, prefix), msg, expireMs = expire)
             msg
         }
     }
@@ -517,7 +547,7 @@ object PresenceNotify {
     }
 
     private fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(
-        context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        context, 0, Intent(context, MainActivity::class.java).setData(MainActivity.openUri("presence")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -539,7 +569,8 @@ object PresenceNotify {
             .build()
     }
 
-    fun event(context: Context, title: String, text: String, forceOffAction: Boolean = false, kind: Kind = Kind.ROUTINE) {
+    /** [expireMs] = notifikácia sa po tomto čase sama zavrie (1.69.15: text o ostatných členoch domácnosti nesmie visieť nad 12 h mimo domu). */
+    fun event(context: Context, title: String, text: String, forceOffAction: Boolean = false, kind: Kind = Kind.ROUTINE, expireMs: Long? = null) {
         val now = System.currentTimeMillis()
         synchronized(this) {
             val key = "$kind|$title|$text"
@@ -557,8 +588,9 @@ object PresenceNotify {
             .setContentIntent(openApp(context))
         // bežná správa, ktorá nahrádza predchádzajúcu ešte nezavretú: bez ďalšieho zvuku
         if (kind == Kind.ROUTINE && !forceOffAction) b.setOnlyAlertOnce(true)
+        if (expireMs != null) b.setTimeoutAfter(expireMs)
         if (forceOffAction) {
-            val pi = PendingIntent.getBroadcast(context, 77, Intent(context, PresenceReceiver::class.java).setAction(PresenceService.ACTION_FORCE_OFF),
+            val pi = PendingIntent.getBroadcast(context, 77, Intent(context, PresenceAlarmReceiver::class.java).setAction(PresenceService.ACTION_FORCE_OFF),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             b.addAction(0, "Aj tak zhasnúť", pi)
         }
@@ -645,7 +677,7 @@ class PresenceService : Service() {
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0)
             foregroundStarted = true
         } catch (e: Exception) {
-            PresenceStore.log(this, "Android nedovolil spustiť automatiku na pozadí (${e.javaClass.simpleName}). Otvor appku.")
+            startFailed(this, e.javaClass.simpleName)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -658,6 +690,7 @@ class PresenceService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        startSucceeded(this)
         if (callback == null) {
             PresenceStore.log(this, when (intent?.action) {
                 null -> "Automatika znova spustená (Android ju reštartoval)."
@@ -706,6 +739,12 @@ class PresenceService : Service() {
                 watchesFryers = false
             }
         }
+    }
+
+    /** Zatvorenie appky zo zoznamu posledných: niektoré telefóny potom proces zabijú – strážca skontroluje o minútu. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        scheduleWatchdog(this, 60_000L)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -812,6 +851,10 @@ class PresenceService : Service() {
             val step = PresenceMachine.step(old, e, cfg.departDelayMs)
             if (step.status != old) {
                 PresenceStore.saveStatus(ctx, step.status)
+                // 1.69.14: ostatným telefónom aj cez internet (doma / nie doma); krátky výpadok WiFi (LEAVING) sa neposiela
+                if (step.status.state != old.state && (step.status.state == PresenceState.HOME || step.status.state == PresenceState.AWAY)) {
+                    runCatching { HouseSyncEngine.publishPresence(ctx, step.status.state == PresenceState.HOME) }
+                }
                 when {
                     old.state == PresenceState.LEAVING && step.status.state == PresenceState.HOME ->
                         PresenceStore.log(ctx, "Krátky výpadok domácej WiFi (${(e.time - old.since) / 1000} s) – nič sa nerobí.")
@@ -852,14 +895,20 @@ class PresenceService : Service() {
             }
             PresenceAction.DEPART -> {
                 val cfg = PresenceStore.config(ctx)
-                // odchod: rozhoduje posledná známa informácia spred odpojenia (pri odchode už telefón nič nepošle ani neprijme)
-                val stay = HouseDecision.stayingHome(HouseholdStore.members(ctx), HouseholdStore.phoneId(ctx), before.since, cfg.memberWindowMs)
-                if (stay.isNotEmpty()) {
-                    val msg = HouseDecision.stayText(stay) + " – nezhasínam."
+                // odchod: rozhoduje posledná známa informácia spred odpojenia (UDP v domácej WiFi) a od 1.69.14 aj
+                // správy „doma / nie doma“ cez internet – pred rozhodnutím sa krátko stiahnu najnovšie
+                withContext(Dispatchers.IO) { runCatching { HouseSyncEngine.refreshBlocking(ctx, 10_000) } }
+                val now = System.currentTimeMillis()
+                val view = HousePresence.departure(HouseholdStore.members(ctx), HouseholdStore.netPresence(ctx), HouseholdStore.phoneId(ctx),
+                    before.since, cfg.memberWindowMs, now)
+                if (view.stay.isNotEmpty()) {
+                    val msg = HousePresence.stayText(view.stay, now) + " – nezhasínam."
                     PresenceStore.log(ctx, msg)
-                    if (cfg.notifyDone) PresenceNotify.event(ctx, PresenceNotify.departTitle(ctx, "Odišiel si"), "$msg Ak už doma nikto nie je, ťukni na Aj tak zhasnúť.", forceOffAction = true)
+                    if (cfg.notifyDone) PresenceNotify.event(ctx, PresenceNotify.departTitle(ctx, "Odišiel si"), "$msg Ak už doma nikto nie je, ťukni na Aj tak zhasnúť.", forceOffAction = true,
+                        expireMs = HousePresence.HIDE_AFTER_AWAY_MS)
                 } else {
-                    PresenceActions.depart(ctx, manual = false)
+                    // nikto nie je určite doma: zhasína sa ako doteraz, ale text netvrdí, že doma nikto nie je, ak to nevieme
+                    PresenceActions.depart(ctx, manual = false, household = HousePresence.departNote(view, now))
                 }
             }
             null -> {}
@@ -992,10 +1041,12 @@ class PresenceService : Service() {
         val net = houseNet ?: return
         if (homeNet == null || PresenceStore.status(this).state != PresenceState.HOME) return
         scope.launch { HouseholdNet.send(this@PresenceService, net, type, houseBroadcast) }
+        // 1.69.14: „doma“ aj cez internet – najviac raz za 30 min (pre telefóny mimo domácej WiFi)
+        runCatching { HouseSyncEngine.publishPresence(this, true) }
     }
 
     private fun alarmIntent(action: String): PendingIntent = PendingIntent.getBroadcast(
-        this, action.hashCode(), Intent(this, PresenceReceiver::class.java).setAction(action),
+        this, action.hashCode(), Intent(this, PresenceAlarmReceiver::class.java).setAction(action),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -1051,6 +1102,112 @@ class PresenceService : Service() {
         const val ACTION_RELOAD = "sk.domov.ovladanie.PRESENCE_RELOAD"
         const val ACTION_BEAT = "sk.domov.ovladanie.PRESENCE_BEAT"
         const val ACTION_FORCE_OFF = "sk.domov.ovladanie.PRESENCE_FORCE_OFF"
+        const val ACTION_WATCHDOG = "sk.domov.ovladanie.PRESENCE_WATCHDOG"
+        private const val WD_PREFS = "presence_watchdog"
+        private const val ID_NOT_RUNNING = 4202
+
+        /** Budík strážcu bol presný (extra; budíky z 1.69.1 ho nemajú → presný ako vtedy). */
+        const val EXTRA_EXACT = "exact"
+
+        /** Jeden PendingIntent (extras nie sú súčasťou identity): nový budík nahradí starý, FLAG_UPDATE_CURRENT prepíše extra. */
+        private fun watchdogIntent(context: Context, exact: Boolean = true): PendingIntent = PendingIntent.getBroadcast(
+            context, ACTION_WATCHDOG.hashCode(),
+            Intent(context, PresenceAlarmReceiver::class.java).setAction(ACTION_WATCHDOG).putExtra(EXTRA_EXACT, exact),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        private fun canExact(am: AlarmManager): Boolean = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+
+        /**
+         * [wantExact] = presný budík (ak smie): len ten dovolí spustiť službu v popredí z pozadia – po výpadku a po
+         * zamietnutom štarte. Kým služba beží, stačí nepresný (S5), ktorý telefón tak často nebudí.
+         */
+        fun scheduleWatchdog(context: Context, inMs: Long = PresenceWatchdog.INTERVAL_MS, wantExact: Boolean = true) {
+            val am = context.getSystemService(AlarmManager::class.java) ?: return
+            val at = System.currentTimeMillis() + inMs
+            val exact = wantExact && canExact(am)
+            val pi = watchdogIntent(context, exact)
+            try {
+                if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            } catch (_: SecurityException) {
+                runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi) }
+            }
+        }
+
+        fun cancelWatchdog(context: Context) {
+            runCatching { context.getSystemService(AlarmManager::class.java)?.cancel(watchdogIntent(context)) }
+        }
+
+        /** Budík strážcu: služba má bežať a nebeží → spustiť (z presného budíka); nemá bežať → strážcu zrušiť. */
+        fun watchdog(context: Context, firedExact: Boolean = true) {
+            val cfg = runCatching { PresenceStore.config(context) }.getOrNull() ?: return
+            val running = instance?.let { it.foregroundStarted && !it.stopping } == true
+            val act = PresenceWatchdog.decide(cfg.enabled, cfg.home != null, running)
+            val am = context.getSystemService(AlarmManager::class.java)
+            val step = PresenceWatchdog.plan(act, firedExact, am != null && canExact(am))
+            if (step.nextMs == null) {
+                cancelWatchdog(context)
+                return
+            }
+            if (step.syncNow) {
+                val failures = context.getSharedPreferences(WD_PREFS, Context.MODE_PRIVATE).getInt("failures", 0)
+                if (PresenceWatchdog.shouldLogRestart(failures)) PresenceStore.log(context, "Automatika nebežala – strážca ju spúšťa znova.")
+            }
+            // ďalšia kontrola, aj keby sa spustenie nepodarilo bez výnimky (služba sa sama ozve a posunie ju)
+            scheduleWatchdog(context, step.nextMs, step.exact)
+            if (step.syncNow) sync(context)
+        }
+
+        /** Spustenie zlyhalo (napr. ForegroundServiceStartNotAllowedException): skúsiť znova s odstupom, pri opakovaní upozorniť. */
+        internal fun startFailed(context: Context, reason: String) {
+            val p = context.getSharedPreferences(WD_PREFS, Context.MODE_PRIVATE)
+            val n = p.getInt("failures", 0) + 1
+            val now = System.currentTimeMillis()
+            val e = p.edit().putInt("failures", n)
+            // S4: história najviac raz za hodinu (inak ~190 riadkov denne vytlačí skutočné udalosti)
+            if (PresenceWatchdog.shouldLogFailure(n, p.getLong("logged_at", 0L), now)) {
+                PresenceStore.log(context, PresenceWatchdog.failureText(n, reason))
+                e.putLong("logged_at", now)
+            }
+            e.apply()
+            scheduleWatchdog(context, PresenceWatchdog.retryDelayMs(n))
+            if (PresenceWatchdog.shouldNotify(n)) notifyNotRunning(context)
+        }
+
+        internal fun startSucceeded(context: Context) {
+            val p = context.getSharedPreferences(WD_PREFS, Context.MODE_PRIVATE)
+            val failures = p.getInt("failures", 0)
+            if (failures != 0) {
+                PresenceWatchdog.recoveredText(failures)?.let { PresenceStore.log(context, it) }
+                p.edit().putInt("failures", 0).remove("logged_at").apply()
+            }
+            PresenceNotify.cancel(context, ID_NOT_RUNNING)
+            // beží: ďalšia kontrola nepresná a zriedkavejšia (S5)
+            scheduleWatchdog(context, PresenceWatchdog.HEALTHY_MS, wantExact = false)
+        }
+
+        private fun notifyNotRunning(context: Context) {
+            PresenceNotify.channels(context)
+            val open = PendingIntent.getActivity(
+                context, 0, Intent(context, MainActivity::class.java).setData(MainActivity.openUri("presence"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val n = NotificationCompat.Builder(context, PresenceNotify.CH_EVENTS)
+                .setSmallIcon(R.drawable.ic_bulb)
+                .setContentTitle("Automatika príchodu a odchodu nebeží")
+                .setContentText("Android ju nedovolil spustiť na pozadí. Ťukni a otvor appku.")
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .build()
+            try {
+                context.getSystemService(NotificationManager::class.java)?.notify(ID_NOT_RUNNING, n)
+            } catch (_: SecurityException) {
+                // bez povolenia notifikácií – zostane záznam v histórii
+            }
+        }
         /**
          * „Som doma“: kým telefón nespí, najviac raz za 4 min (predtým 45 s), ale vždy aspoň 3× za okno
          * „ozval sa za posledných X min“, aby ostatné telefóny nepovažovali tento telefón za preč.
@@ -1094,9 +1251,12 @@ class PresenceService : Service() {
                 try {
                     ContextCompat.startForegroundService(context, intent.setAction(ACTION_RELOAD))
                 } catch (e: Exception) {
-                    PresenceStore.log(context, "Automatiku sa nepodarilo spustiť (${e.javaClass.simpleName}). Otvor appku.")
+                    // Android 12+: ForegroundServiceStartNotAllowedException (štart z pozadia bez výnimky) – strážca skúsi znova
+                    startFailed(context, e.javaClass.simpleName)
                 }
             } else {
+                cancelWatchdog(context)
+                PresenceNotify.cancel(context, ID_NOT_RUNNING)
                 instance?.markStopping()
                 context.stopService(intent)
             }
@@ -1104,7 +1264,11 @@ class PresenceService : Service() {
     }
 }
 
-/** Spustenie po reštarte telefónu / aktualizácii appky a budíky (záloha časovačov, keď telefón spí). */
+/**
+ * Spustenie po reštarte telefónu / aktualizácii appky. Receiver musí byť exportovaný (BOOT_COMPLETED), preto spracuje
+ * len tieto dve systémové akcie – budíky a tlačidlo „Aj tak zhasnúť“ idú cez neexportovaný [PresenceAlarmReceiver]
+ * (od 1.68.2; predtým mohla ktorákoľvek appka poslať PRESENCE_FORCE_OFF a zhasnúť zariadenia).
+ */
 class PresenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
@@ -1114,6 +1278,7 @@ class PresenceReceiver : BroadcastReceiver() {
                     PresenceStore.log(context, if (intent.action == Intent.ACTION_BOOT_COMPLETED) "Telefón sa zapol – spúšťam automatiku."
                         else "Appka sa aktualizovala – spúšťam automatiku.")
                 }
+                if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) cancelLegacyAlarms(context)
                 BackupManager.recover(context)
                 PresenceService.sync(context)
                 BackupManager.schedule(context)
@@ -1127,12 +1292,34 @@ class PresenceReceiver : BroadcastReceiver() {
                 runCatching { MealPromptAlarm.schedule(context) }
                 // ranný prehľad: nastaviť budík a poslať, ak telefón bol ráno vypnutý (len keď je zapnutý)
                 val pending = goAsync()
-                MorningBriefAlarm.check(context) { pending.finish() }
+                MorningBriefAlarm.check(context) { Bg.afterWidgets { pending.finish() } }
             }
+        }
+    }
+
+    /** Budíky z verzií pred 1.68.2 mierili sem; po aktualizácii ich zrušíme (PresenceService.sync nastaví nové). */
+    private fun cancelLegacyAlarms(context: Context) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        for (action in listOf(PresenceService.ACTION_TICK, PresenceService.ACTION_GUARD, PresenceService.ACTION_BEAT)) {
+            val old = PendingIntent.getBroadcast(
+                context, action.hashCode(), Intent(context, PresenceReceiver::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
+            ) ?: continue
+            runCatching { am.cancel(old) }
+            old.cancel()
+        }
+    }
+}
+
+/** Budíky automatiky (záloha časovačov, keď telefón spí) a tlačidlo „Aj tak zhasnúť“. Neexportovaný – len vlastné PendingIntenty. */
+class PresenceAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
             PresenceService.ACTION_TICK, PresenceService.ACTION_GUARD, PresenceService.ACTION_BEAT -> {
                 val svc = PresenceService.instance
                 if (svc != null) svc.onAlarm(intent.action!!) else PresenceService.sync(context)
             }
+            PresenceService.ACTION_WATCHDOG -> PresenceService.watchdog(context, intent.getBooleanExtra(PresenceService.EXTRA_EXACT, true))
             PresenceService.ACTION_FORCE_OFF -> {
                 context.getSystemService(NotificationManager::class.java)?.cancel(PresenceNotify.ID_STAY)
                 val svc = PresenceService.instance

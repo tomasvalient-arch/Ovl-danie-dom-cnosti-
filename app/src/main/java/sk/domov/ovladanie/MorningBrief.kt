@@ -13,6 +13,19 @@ import java.time.temporal.ChronoUnit
 /** Stav zariadení pre prehľad: [on] = názvy zapnutých, [checked] = koľko sa zisťovalo, [unknown] = koľko sa neozvalo. */
 data class BriefDevices(val on: List<String>, val checked: Int, val unknown: Int)
 
+/** Senzory pre prehľad (od 1.69): poplachy, otvorené dvere/okná, teplota doma, slabé batérie. Texty už na zobrazenie. */
+data class BriefSensors(
+    val alarms: List<String> = emptyList(),
+    val open: List<String> = emptyList(),
+    val climate: List<String> = emptyList(),
+    val lowBattery: List<String> = emptyList(),
+) {
+    val isEmpty: Boolean get() = alarms.isEmpty() && open.isEmpty() && climate.isEmpty() && lowBattery.isEmpty()
+}
+
+/** Posledný známy stav senzora a jeho vek (null = nevieme kedy). */
+data class SensorSnapshot(val device: Device, val values: Map<String, Any>, val ageMs: Long?)
+
 /** Údaje pre jeden prehľad. Chýbajúci zdroj (null / prázdne) sa v texte jednoducho vynechá. */
 data class BriefContent(
     val date: LocalDate,
@@ -24,6 +37,7 @@ data class BriefContent(
     /** Od 1.52: zvlášť Môj a Spoločný; keď sú zadané, prebijú [shopLeft]. */
     val shopMine: Int? = null,
     val shopShared: Int? = null,
+    val sensors: BriefSensors? = null,
 )
 
 data class BriefText(val title: String, val short: String, val big: String, val lines: List<String>)
@@ -77,8 +91,8 @@ object MorningBrief {
     fun eventLines(events: List<EventItem>, today: LocalDate): List<String> {
         data class Line(val days: Int, val name: String, val text: String)
         val out = ArrayList<Line>()
-        for (p in Events.expand(events)) {
-            val occ = Events.occurrence(p, today) ?: continue
+        for (p in Events.expand(events)) for (occ in Events.occurrencesBetween(p, today, today.plusDays((Events.dayOffsets(p).maxOrNull() ?: 0).toLong()))) {
+            // 1.69.5: opakovaná udalosť môže mať v okne viac výskytov (dnes aj „o 7 dní“ pri týždennej)
             val days = ChronoUnit.DAYS.between(today, occ).toInt()
             if (days == 0) {
                 val age = Events.age(p, occ)?.let { " (${Events.yearsText(it)})" } ?: ""
@@ -134,11 +148,14 @@ object MorningBrief {
 
     fun compose(c: BriefContent): BriefText {
         val lines = ArrayList<String>()
+        // poplach senzora (voda, dym…) je najdôležitejší – ide na začiatok, aby bol vidno aj v zbalenej notifikácii
+        c.sensors?.alarms?.takeIf { it.isNotEmpty() }?.let { lines += "Pozor: " + it.joinToString(", ") }
         c.weather?.let { lines += weatherLine(it) }
         lines += meninyLine(c.date)
         lines += eventLines(c.events, c.date)
         shopLine(c.shopMine, c.shopShared, c.shopLeft)?.let { lines += it }
         devicesLine(c.devices)?.let { lines += it }
+        lines += sensorLines(c.sensors)
         return BriefText(title(c.date), lines.first(), lines.joinToString("\n"), lines)
     }
 
@@ -160,6 +177,51 @@ object MorningBrief {
         if (kind == AutoKind.FRYER) return SafeOff.fryerRunning(values)
         val dp = SafeOff.certainPower(d, values) ?: return null
         return values[dp] as? Boolean
+    }
+
+    // ------------------------------------------------------------------ senzory (Zigbee)
+
+    /** Teplota a vlhkosť staršia ako toto sa do prehľadu nedáva (senzor hlási len pri zmene, appka nemusela bežať). */
+    const val CLIMATE_MAX_AGE_MS = 6L * 60 * 60 * 1000
+    /** Otvorené dvere/okno a poplach: stav nie starší ako toto. */
+    const val STATE_MAX_AGE_MS = 72L * 60 * 60 * 1000
+    const val MAX_SENSOR_NAMES = 4
+
+    /** Zhrnie senzory z posledného známeho stavu; null = žiadny senzor nemá čo hlásiť. */
+    fun sensors(list: List<SensorSnapshot>): BriefSensors? {
+        val alarms = ArrayList<String>()
+        val open = ArrayList<String>()
+        val climate = ArrayList<String>()
+        val low = ArrayList<String>()
+        for (sn in list) {
+            val r = runCatching { Sensors.read(sn.device, sn.values) }.getOrNull() ?: continue
+            val age = sn.ageMs
+            val fresh = age != null && age in 0..STATE_MAX_AGE_MS
+            if (r.batteryLow) low += sn.device.name
+            if (!r.known) continue
+            when (r.kind) {
+                SensorKind.DOOR -> if (r.alarm && fresh) open += sn.device.name
+                SensorKind.CLIMATE -> if (age != null && age in 0..CLIMATE_MAX_AGE_MS) climate += sn.device.name + " " + Sensors.tileText(r).substringBefore(" · slabá")
+                SensorKind.LEAK, SensorKind.SMOKE, SensorKind.GAS, SensorKind.CO -> if (r.alarm && fresh) alarms += r.title + " – " + sn.device.name
+                else -> {}
+            }
+        }
+        return BriefSensors(alarms, open, climate, low).takeIf { !it.isEmpty }
+    }
+
+    private fun names(list: List<String>): String {
+        val more = list.size - MAX_SENSOR_NAMES
+        return list.take(MAX_SENSOR_NAMES).joinToString(", ") + if (more > 0) " a ešte $more" else ""
+    }
+
+    /** Riadky senzorov (bez poplachu, ten je na začiatku): „Doma: Obývačka 21,4 °C · 48 %“, „Otvorené: …“, „Slabá batéria: …“. */
+    fun sensorLines(s: BriefSensors?): List<String> {
+        if (s == null) return emptyList()
+        val out = ArrayList<String>()
+        if (s.climate.isNotEmpty()) out += "Doma: " + s.climate.take(MAX_SENSOR_NAMES).joinToString("; ")
+        if (s.open.isNotEmpty()) out += "Otvorené: " + names(s.open)
+        if (s.lowBattery.isNotEmpty()) out += "Slabá batéria: " + names(s.lowBattery)
+        return out
     }
 
     // ------------------------------------------------------------------ plánovanie

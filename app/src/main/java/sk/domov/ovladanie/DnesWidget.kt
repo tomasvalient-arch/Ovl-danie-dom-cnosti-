@@ -18,8 +18,11 @@ import java.time.ZoneId
  */
 class DnesWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) DnesWidget.render(context, appWidgetManager, id)
-        DnesWidget.scheduleMidnight(context)
+        val app = context.applicationContext
+        Bg.receiver(goAsync()) {
+            for (id in appWidgetIds) DnesWidget.render(app, appWidgetManager, id)
+            DnesWidget.scheduleMidnight(app)
+        }
     }
 }
 
@@ -28,7 +31,13 @@ object DnesWidget {
     private const val MIDNIGHT_REQ = 7410
     private val LINE_IDS = intArrayOf(R.id.dnes_line1, R.id.dnes_line2, R.id.dnes_line3, R.id.dnes_line4)
 
+    /** Prekreslí všetky widgety Dnes na pozadí (čítanie udalostí a nákupu neblokuje obrazovku). */
     fun redrawAll(context: Context) {
+        val app = context.applicationContext
+        Bg.widgets { redrawAllNow(app) }
+    }
+
+    private fun redrawAllNow(context: Context) {
         runCatching {
             val app = context.applicationContext
             val manager = AppWidgetManager.getInstance(app) ?: return
@@ -63,6 +72,12 @@ object DnesWidget {
         val myId = runCatching { HouseholdStore.phoneId(context) }.getOrDefault("")
         val events = runCatching { EventsStore.events(context) }.getOrDefault(emptyList())
         val lines = ArrayList<String>()
+        // senzory z posledného známeho stavu (Zigbee): poplach a otvorené okná hore, teplota doma
+        val sensors = runCatching { MorningBriefAlarm.sensorSummary(context) }.getOrNull()
+        sensors?.let { s ->
+            if (s.alarms.isNotEmpty()) lines += "Pozor: " + s.alarms.joinToString(", ")
+            lines += MorningBrief.sensorLines(BriefSensors(open = s.open))
+        }
         for (e in Calendar.onDay(events, today, myId)) {
             val time = Events.timeRange(e)
             lines += if (time.isEmpty()) Events.title(e) else "${Events.title(e)}  $time"
@@ -72,6 +87,7 @@ object DnesWidget {
             if (n.lowercase() !in shownMeniny) lines += "Meniny: $n"
         }
         if (lines.isEmpty()) lines += "Dnes nič v kalendári"
+        sensors?.let { s -> lines += MorningBrief.sensorLines(BriefSensors(climate = s.climate)) }
         for (i in LINE_IDS.indices) {
             if (i < lines.size) {
                 views.setViewVisibility(LINE_IDS[i], View.VISIBLE)
@@ -95,6 +111,7 @@ object DnesWidget {
             PendingIntent.getActivity(
                 context, 7401,
                 Intent(context, MainActivity::class.java)
+                    .setData(MainActivity.openUri("widget-dnes", "events"))
                     .putExtra(MainActivity.EXTRA_PAGE, "events")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 flags,
@@ -105,6 +122,7 @@ object DnesWidget {
             PendingIntent.getActivity(
                 context, 7402,
                 Intent(context, MainActivity::class.java)
+                    .setData(MainActivity.openUri("widget-dnes", "events-add"))
                     .putExtra(MainActivity.EXTRA_PAGE, "events-add")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 flags,
@@ -115,6 +133,7 @@ object DnesWidget {
             PendingIntent.getActivity(
                 context, 7403,
                 Intent(context, MainActivity::class.java)
+                    .setData(MainActivity.openUri("widget-dnes", "shopping"))
                     .putExtra(MainActivity.EXTRA_PAGE, "shopping")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 flags,

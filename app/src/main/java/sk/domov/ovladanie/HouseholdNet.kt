@@ -52,7 +52,7 @@ object HouseholdStore {
     fun adopt(context: Context, key: String): Boolean {
         val k = key.trim()
         if (!HouseholdCrypto.isValidKey(k) || k == key(context)) return false
-        prefs(context).edit().putString("key", k).remove("members").putLong("shared_at", System.currentTimeMillis()).apply()
+        prefs(context).edit().putString("key", k).remove("members").remove(NET_KEY).putLong("shared_at", System.currentTimeMillis()).apply()
         PresenceStore.log(context, "Telefón sa pridal do domácnosti (nový kľúč domácnosti).")
         PresenceService.sync(context)
         HouseSyncEngine.schedule(context)
@@ -107,7 +107,30 @@ object HouseholdStore {
         prefs(context).edit().putString("members", HouseDecision.membersToJson(change(members(context)))).apply()
     }
 
-    fun remove(context: Context, id: String) = update(context) { list -> list.filter { it.id != id } }
+    fun remove(context: Context, id: String) {
+        update(context) { list -> list.filter { it.id != id } }
+        updateNet(context) { list -> list.filter { it.id != id } }
+    }
+
+    // ---------------------------------------------- 1.69.14: „doma / nie doma“ cez internet (HousePresence)
+
+    /** Mimo zálohy (BackupSpec berie z domov_household len id, name, key, members) – je to len krátkodobý stav. */
+    private const val NET_KEY = "net_presence"
+
+    fun netPresence(context: Context): List<NetPresence> = HousePresence.fromJson(prefs(context).getString(NET_KEY, null))
+
+    @Synchronized
+    private fun updateNet(context: Context, change: (List<NetPresence>) -> List<NetPresence>) {
+        prefs(context).edit().putString(NET_KEY, HousePresence.toJson(change(netPresence(context)))).apply()
+    }
+
+    /** Uloží správu cez internet, ak je novšia. Vráti predchádzajúcu správu (Pair.second, null = prvá) alebo null = nič nové. */
+    @Synchronized
+    fun receiveNet(context: Context, inc: NetPresence): Pair<NetPresence, NetPresence?>? {
+        val (next, prev) = HousePresence.receive(netPresence(context), inc) ?: return null
+        prefs(context).edit().putString(NET_KEY, HousePresence.toJson(next)).apply()
+        return inc to prev
+    }
 }
 
 /** Posielanie a príjem UDP správ „som doma“ v domácej WiFi. */

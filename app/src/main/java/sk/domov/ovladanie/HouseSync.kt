@@ -192,14 +192,15 @@ object HouseSync {
     }
 
     /**
-     * Rozdelí záznamy do obálok, aby otvorený text každej ostal pod [MAX_PLAIN].
+     * Rozdelí záznamy do obálok, aby otvorený text každej ostal pod [MAX_PLAIN] bajtov (UTF-8).
      * Prázdny zoznam -> žiadna obálka (okrem type=want, tá ide vždy jedna).
      */
     fun pack(from: String, type: String, items: List<JSONObject>): List<String> {
         if (type == TYPE_WANT) return listOf(envelope(from, TYPE_WANT).toString())
         if (items.isEmpty()) return emptyList()
         return packAll(from, type, items.flatMap { item ->
-            if (item.optString("k") != KIND_PART && envelope(from, type, listOf(item)).toString().length > MAX_PLAIN) splitRecord(from, type, item)
+            // v bajtoch UTF-8 (diakritika 2 B, emoji 4 B), nie v znakoch – inak správa prekročí limit ntfy a stratí sa
+            if (item.optString("k") != KIND_PART && utf8Len(envelope(from, type, listOf(item)).toString()) > MAX_PLAIN) splitRecord(from, type, item)
             else listOf(item)
         })
     }
@@ -308,10 +309,10 @@ object HouseSync {
         for (item in items) {
             val trial = ArrayList(batch).also { it += item }
             val text = envelope(from, type, trial).toString()
-            if (text.length > MAX_PLAIN && batch.isNotEmpty()) {
+            if (utf8Len(text) > MAX_PLAIN && batch.isNotEmpty()) {
                 flush()
                 val single = envelope(from, type, listOf(item)).toString()
-                if (single.length > MAX_PLAIN) {
+                if (utf8Len(single) > MAX_PLAIN) {
                     // príliš veľká položka – aj tak ju pošleme (vzácne); príjemca s limitom ju môže zahodiť
                     out += single
                 } else {
@@ -324,6 +325,17 @@ object HouseSync {
         flush()
         return out
     }
+
+    /** Koľko po poslednej dávke v tichom okne musí byť bez nových správ, aby sme prvé stiahnutie považovali za hotové. */
+    const val QUIET_SETTLE_MS = 2L * 60 * 1000
+
+    /**
+     * Skončiť ticho po pripojení do domácnosti? Áno, keď sme už v tichu niečo zlúčili ([lastApplyAt]), tento beh nič nové
+     * nepriniesol a od poslednej dávky ubehlo aspoň [QUIET_SETTLE_MS]. (Do 1.68.2 sa ticho končilo hneď po prvej dávke,
+     * takže zvyšok úplného zoznamu prišiel ako desiatky notifikácií „Pridané“.) Najneskôr ho ukončí okno 45 min.
+     */
+    fun quietEnds(quiet: Boolean, gotIncoming: Boolean, lastApplyAt: Long, now: Long): Boolean =
+        quiet && !gotIncoming && lastApplyAt > 0 && now - lastApplyAt >= QUIET_SETTLE_MS
 
     /** Zahodí tombstone staršie ako [TOMBSTONE_MS] (živé položky ostávajú). */
     fun pruneTombstones(items: List<JSONObject>, now: Long, maxAge: Long = TOMBSTONE_MS): List<JSONObject> =

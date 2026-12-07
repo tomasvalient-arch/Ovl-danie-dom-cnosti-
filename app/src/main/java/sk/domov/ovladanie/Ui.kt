@@ -199,6 +199,7 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
             "meals" -> MealsScreen(onBack = { popPage() })
             "meals-pantry" -> MealsScreen(onBack = { popPage() }, startPantry = true)
             "backup" -> BackupScreen(onBack = { popPage() })
+            "vault" -> VaultScreen(onBack = { popPage() })
             "weather" -> WeatherSettingsScreen(vm.weather, onBack = { popPage() })
             "heat-login" -> HeatLoginScreen(
                 vm = vm,
@@ -287,7 +288,11 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
                 val ctx = LocalContext.current
                 val autoAlert = remember(tab, pages.size, states) { PresenceStore.config(ctx).enabled && !PresenceService.isRunning && !demo }
                 val chatTick = rememberChatTick()
-                val chatUnread = remember(chatTick) { ChatStore.unread(ctx) }
+                // počet neprečítaných z databázy chatu na pozadí (M12)
+                var chatUnread by remember { mutableStateOf(0) }
+                LaunchedEffect(chatTick) {
+                    chatUnread = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ChatStore.unread(ctx) }
+                }
                 HomeBottomBar(selected = tab, onSelect = { tab = it }, automationAlert = autoAlert, chatUnread = chatUnread)
             },
         ) { tabPadding ->
@@ -484,7 +489,15 @@ internal fun zigbeeStatusText(device: Device, values: Map<String, Any>): String?
 internal fun statusText(device: Device, state: DeviceState): String = when (state) {
     is DeviceState.Loading -> "Pripájam sa…"
     is DeviceState.Error -> "Nedostupné – ťukni pre podrobnosti"
-    is DeviceState.Online -> zigbeeStatusText(device, state.values) ?: LightChannels.detect(device, state.values)?.let { LightChannels.summary(it, state.values) } ?: run {
+    is DeviceState.Online -> withRadar(device, state.values, onlineText(device, state))
+}
+
+/** Vypínač s radarom: k stavu pripojí prítomnosť („Zapnuté · prítomnosť“). */
+private fun withRadar(device: Device, values: Map<String, Any>, text: String): String =
+    Radar.read(device, values)?.let { Radar.tileSuffix(it) }?.let { "$text · $it" } ?: text
+
+private fun onlineText(device: Device, state: DeviceState.Online): String =
+    zigbeeStatusText(device, state.values) ?: LightChannels.detect(device, state.values)?.let { LightChannels.summary(it, state.values) } ?: run {
         val spec = Light.detect(state.values, device.schema)
         val fryer = Fryer.detect(state.values)
         val power = powerDpOf(device, state.values)
@@ -499,7 +512,6 @@ internal fun statusText(device: Device, state: DeviceState): String = when (stat
             else -> "Vypnuté"
         }
     }
-}
 
 @Composable
 internal fun ValueDialog(

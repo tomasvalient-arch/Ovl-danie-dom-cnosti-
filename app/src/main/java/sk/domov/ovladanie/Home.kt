@@ -150,6 +150,9 @@ internal fun HomeMain(
     val cfg = remember(pagesOpen, tick) { PresenceStore.config(context) }
     val status = remember(pagesOpen, tick) { PresenceStore.status(context) }
     val members = remember(pagesOpen, tick) { HouseholdStore.members(context) }
+    // 1.69.14: „doma / nie doma“ ostatných aj cez internet (keď nie si na domácej WiFi)
+    val netPresence = remember(pagesOpen, tick) { HouseholdStore.netPresence(context) }
+    val selfId = remember { HouseholdStore.phoneId(context) }
     val serviceRunning = remember(pagesOpen, tick) { PresenceService.isRunning }
     LaunchedEffect(status.state, status.since) {
         while (status.state == PresenceState.LEAVING) { delay(20_000); autoExtra++ }
@@ -164,8 +167,11 @@ internal fun HomeMain(
 
     val now = System.currentTimeMillis()
     val homeNames: String? = if (demo) "Tomáš, Jana" else {
-        val others = members.filter { HouseDecision.isHome(it, now, cfg.memberWindowMin * 60_000L) }.sortedBy { it.name }.map { it.name }
-        val me = if (cfg.enabled && status.state == PresenceState.HOME) listOf(selfName) else emptyList()
+        val selfHome = cfg.enabled && status.state == PresenceState.HOME
+        // 1.69.15: tento telefón je 12 h a viac mimo domu – stav ostatných sa neukazuje (v appke ani inde)
+        val others = if (PresenceStore.othersHidden(context, now)) emptyList()
+            else HousePresence.chipNames(HousePresence.statuses(members, netPresence, selfId, now, cfg.memberWindowMs, selfHome), now)
+        val me = if (selfHome) listOf(selfName) else emptyList()
         (me + others).joinToString(", ").ifBlank { null }
     }
     // východ a západ slnka: jeden zdroj pre celú appku (SunRepository – výpočet NOAA z najpresnejšej známej polohy)
@@ -175,6 +181,10 @@ internal fun HomeMain(
     val sunset = sun?.setText
     val moonVisible = MoonStore.visible(context)
     val moon by rememberMoonPhase(tick)
+    // 1.69.9: čo je na karte Domov – počasie a mesiac z existujúcich uložení, ostatné z HomeStore
+    val layout = remember(pagesOpen, tick, weatherUi.settings.visible, moonVisible) {
+        HomeStore.layout(context, weatherUi.settings.visible, moonVisible)
+    }
 
     var confirmAllOff by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf<Device?>(null) }
@@ -195,7 +205,7 @@ internal fun HomeMain(
         LaunchedEffect(pulling) { if (pulling) { delay(1200); pulling = false } }
         androidx.compose.material3.pulltorefresh.PullToRefreshBox(
             isRefreshing = pulling || weatherUi.loading,
-            onRefresh = { pulling = true; if (wifiOn) vm.refreshAll(); vm.weather.refresh(force = true) },
+            onRefresh = { pulling = true; if (wifiOn) vm.refreshAll() else vm.refreshFromCloud(force = true); vm.weather.refresh(force = true) },
             modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
         ) {
         LazyVerticalGrid(
@@ -206,52 +216,68 @@ internal fun HomeMain(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "header") {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            greetingText(firstName),
-                            style = MaterialTheme.typography.headlineMedium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Surface(
-                            onClick = { onPage("meals") },
-                            shape = RoundedCornerShape(22.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
-                        ) {
+            val showWho = layout.who && homeNames != null
+            val showSun = layout.sun && (sunrise != null || sunset != null)
+            if (layout.showHeader || layout.showChips(showWho, showSun, !wifiOn)) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (layout.showHeader) {
                             Row(
-                                modifier = Modifier.height(44.dp).padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Sym.skillet, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Text("Varíme", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                if (layout.greet) {
+                                    Text(
+                                        greetingText(firstName),
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                } else {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                                if (layout.cook) {
+                                    Surface(
+                                        onClick = { onPage("meals") },
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.height(44.dp).padding(horizontal = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(Sym.skillet, contentDescription = null, modifier = Modifier.size(20.dp))
+                                            Text("Varíme", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                if (layout.allOff) {
+                                    Surface(
+                                        onClick = { confirmAllOff = true },
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
+                                        modifier = Modifier.size(44.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                            Icon(Sym.powerSettingsNew, contentDescription = "Všetko vypnúť", modifier = Modifier.size(22.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
-                        Surface(
-                            onClick = { confirmAllOff = true },
-                            shape = RoundedCornerShape(22.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
-                            modifier = Modifier.size(44.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                Icon(Sym.powerSettingsNew, contentDescription = "Všetko vypnúť", modifier = Modifier.size(22.dp))
+                        if (showWho || showSun || !wifiOn) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (showWho) InfoChip(Sym.homeFill, "Doma: $homeNames", good = true)
+                                if (showSun) {
+                                    InfoChip(Sym.wbTwilight, listOfNotNull(sunrise?.let { "Východ $it" }, sunset?.let { "Západ $it" }).joinToString(" · "))
+                                }
+                                if (!wifiOn) InfoChip(Sym.wifiOff, "Bez WiFi", error = true)
                             }
                         }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (homeNames != null) InfoChip(Sym.homeFill, "Doma: $homeNames", good = true)
-                        if (sunrise != null || sunset != null) {
-                            InfoChip(Sym.wbTwilight, listOfNotNull(sunrise?.let { "Východ $it" }, sunset?.let { "Západ $it" }).joinToString(" · "))
-                        }
-                        if (!wifiOn) InfoChip(Sym.wifiOff, "Bez WiFi", error = true)
                     }
                 }
             }
@@ -280,29 +306,46 @@ internal fun HomeMain(
                     )
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "weather") {
-                WeatherCard(vm.weather, onSettings = { onPage("weather") }, moon = moon.takeIf { moonVisible })
+            if (layout.weather) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "weather") {
+                    WeatherCard(vm.weather, onSettings = { onPage("weather") }, moon = moon.takeIf { layout.moon })
+                }
             }
-            if (moonVisible && moon != null && !weatherUi.settings.visible) {
+            if (layout.moon && moon != null && !layout.weather) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "moon") { MoonStrip(moon!!) }
+            }
+            if (!layout.anyOn) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "empty-home") {
+                    Text(
+                        HomeLayout.EMPTY_HINT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onPage(SettingsPage.SCREEN) }.padding(horizontal = 8.dp, vertical = 12.dp),
+                    )
+                }
             }
             // Mimo domácej WiFi ukazuje len malý chip „Bez WiFi“ v hlavičke; veľké červené upozornenie je na Domove zrušené (od 1.34.5)
             notice?.let { msg -> item(span = { GridItemSpan(maxLineSpan) }, key = "notice") { NoticeBanner(message = msg, onDismiss = { vm.dismissNotice() }) } }
 
-            item(span = { GridItemSpan(maxLineSpan) }, key = "events") {
-                TodayRow(events = eventItems, onClick = { onPage("events") }, tick = tick, onAdd = { onPage("events-add") })
+            if (layout.today) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "events") {
+                    TodayRow(events = eventItems, onClick = { onPage("events") }, tick = tick, onAdd = { onPage("events-add") })
+                }
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "shop") {
-                ShoppingRow(items = shopItems, onMine = { onPage("shopping-mine") }, onShared = { onPage("shopping-shared") })
+            if (layout.shop) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "shop") {
+                    ShoppingRow(items = shopItems, onMine = { onPage("shopping-mine") }, onShared = { onPage("shopping-shared") })
+                }
             }
 
-            if (devices.isEmpty()) {
+            if (layout.devices && devices.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "empty") {
                     EmptyHome(wifiOn = wifiOn, cloudSet = cloudSet, onScan = onScan, onAdd = onAdd, onImport = onImport, onGuide = { onPage("guide") }, onHelp = { onPage("help") }, onRestore = { onPage("backup") }, onJoin = { onPage("join") })
                 }
             }
 
-            groups.forEach { (name, list) ->
+            if (layout.devices) groups.forEach { (name, list) ->
                 item(span = { GridItemSpan(maxLineSpan) }, key = "g_$name") {
                     val onCount = list.count { d -> powerDpOf(d, values(d))?.let { values(d)[it] == true } == true }
                     val hasPower = list.count { d -> powerDpOf(d, values(d)) != null }
@@ -673,10 +716,14 @@ private fun ChannelButton(ch: LightChannel, chOn: Boolean, tileOn: Boolean, enab
     }
 }
 
-/** „Naposledy: vypnuté · 22:31 (automatika cez cloud)“ – stav, keď telefón nie je na WiFi. */
+/**
+ * „Naposledy: vypnuté · 22:31 (automatika cez cloud)“ – stav, keď telefón nie je na WiFi. Čerstvo prečítaný z cloudu
+ * (1.69.14): „Z cloudu: zapnuté · 7:12“; keď je starší alebo sa cloud nepodarilo načítať, znova „Naposledy“.
+ */
 private fun lastKnownText(device: Device, values: Map<String, Any>, hasPower: Boolean, on: Boolean, meta: StateCache.Meta?): String {
     val what = if (hasPower) (if (on) "zapnuté" else "vypnuté") else tileStatus(device, DeviceState.Online(values))
-    return "Naposledy: $what" + (meta?.let { " · ${shortTime(it.time)} (${it.source})" } ?: "")
+    val prefix = CloudState.tilePrefix(meta?.source, meta?.time, System.currentTimeMillis())
+    return "$prefix: $what" + (meta?.let { if (prefix == "Z cloudu") " · ${shortTime(it.time)}" else " · ${shortTime(it.time)} (${it.source})" } ?: "")
 }
 
 /** Krátky stav na dlaždicu (napr. „Zapnuté · 80 %“, „118,7 W“). */

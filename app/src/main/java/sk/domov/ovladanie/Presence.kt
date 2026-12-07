@@ -482,3 +482,67 @@ fun presenceServiceText(state: PresenceState, guardEnabled: Boolean): String = w
  */
 fun shouldPostServiceNotification(lastPosted: String?, text: String): Boolean = lastPosted != text
 
+
+/**
+ * Strážca služby automatiky (M5, 1.69.1). Android službu niekedy zabije (pamäť, úspora batérie, pád) a START_STICKY ju
+ * po opakovaných pádoch alebo na niektorých telefónoch neobnoví. Presný budík každých [INTERVAL_MS] skontroluje, či služba
+ * beží, a ak nie, spustí ju (presný budík je výnimka z obmedzenia spúšťania služieb v popredí na pozadí, Android 12+).
+ */
+object PresenceWatchdog {
+    const val INTERVAL_MS = 20 * 60_000L
+    /** Po neúspešnom spustení: skúsiť znova o 1, 5, potom každých 15 min. */
+    val RETRY_MS = longArrayOf(60_000L, 5 * 60_000L, 15 * 60_000L)
+    /** Pri koľkom neúspechu za sebou upozorniť notifikáciou (prvý sa často sám vyrieši pri ďalšom pokuse). */
+    const val NOTIFY_AT = 2
+
+    enum class Act { NONE, RESTART, STOP }
+
+    fun decide(enabled: Boolean, hasHome: Boolean, running: Boolean): Act = when {
+        !enabled || !hasHome -> Act.STOP
+        running -> Act.NONE
+        else -> Act.RESTART
+    }
+
+    /**
+     * S5 (1.69.2): kým služba beží, stačí **nepresná** kontrola raz za [HEALTHY_MS] (Android ju môže posunúť asi o 3/4
+     * intervalu a zlúčiť s inými budíkmi) – predtým presný budík každých 20 min, 72 prebudení denne. Nepresný budík však
+     * nedovolí spustiť službu v popredí z pozadia (Android 12+), preto po zistení výpadku strážca najprv naplánuje
+     * **presný** budík o [EXACT_KICK_MS] a službu spustí až z neho. Daň: výpadok bez zatvorenia appky (pamäť, úspora
+     * batérie) sa zistí do ~30–50 min namiesto do 20 min; zatvorenie zo zoznamu posledných ostáva do 1 min.
+     */
+    const val HEALTHY_MS = 30 * 60_000L
+    const val EXACT_KICK_MS = 5_000L
+
+    /** Čo urobiť pri budíku strážcu: spustiť službu teraz? a ďalší budík (null = žiadny) presný alebo nie. */
+    data class Step(val syncNow: Boolean, val nextMs: Long?, val exact: Boolean)
+
+    fun plan(act: Act, firedExact: Boolean, canExact: Boolean): Step = when (act) {
+        Act.STOP -> Step(false, null, false)
+        Act.NONE -> Step(false, HEALTHY_MS, false)
+        // z presného budíka (alebo keď presné nie sú povolené – nič lepšie nemáme) spustiť hneď
+        Act.RESTART -> if (firedExact || !canExact) Step(true, INTERVAL_MS, true) else Step(false, EXACT_KICK_MS, true)
+    }
+
+    fun retryDelayMs(failures: Int): Long = RETRY_MS[(failures - 1).coerceIn(0, RETRY_MS.size - 1)]
+
+    fun shouldNotify(failures: Int): Boolean = failures == NOTIFY_AT
+
+    /** S4 (1.69.2): opakované neúspechy najviac raz za hodinu, aby nevytlačili skutočné udalosti z histórie (30 riadkov). */
+    const val LOG_EVERY_MS = 60 * 60_000L
+
+    /** Zapísať tento neúspech do histórie? Prvý a druhý (s notifikáciou) vždy, potom najviac raz za [LOG_EVERY_MS]. */
+    fun shouldLogFailure(failures: Int, lastLoggedAt: Long, now: Long): Boolean =
+        failures <= NOTIFY_AT || now - lastLoggedAt >= LOG_EVERY_MS
+
+    fun failureText(failures: Int, reason: String): String = when {
+        failures <= 1 -> "Automatiku sa nepodarilo spustiť ($reason). Skúsim znova o minútu."
+        failures == 2 -> "Automatiku sa znova nepodarilo spustiť ($reason). Skúsim o 5 min, potom každých 15 min."
+        else -> "Automatika stále nebeží ($failures. pokus, $reason). Skúšam každých 15 min – otvor appku."
+    }
+
+    /** Po úspešnom štarte po opakovaných neúspechoch jeden súhrnný riadok (po jednom neúspechu stačí „Automatika spustená“). */
+    fun recoveredText(failures: Int): String? = if (failures >= 2) "Automatika znova beží (po $failures neúspešných pokusoch)." else null
+
+    /** „Strážca ju spúšťa znova“ len pri prvom zistení výpadku, nie pri každom ďalšom pokuse. */
+    fun shouldLogRestart(failures: Int): Boolean = failures == 0
+}

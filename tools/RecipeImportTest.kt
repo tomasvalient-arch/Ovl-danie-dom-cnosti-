@@ -25,6 +25,9 @@ fun main() {
     check("pomlčka a dvojbodka", b.has("Múka", 250.0, "g") && b.has("Mlieko", 500.0, "ml") && b.has("Vajcia", 2.0, "ks"))
     check("1 PL ostane 1 PL, štipka a podľa potreby sú neurčité množstvo", b.has("Cukor", 1.0, "PL") && b.fuzzy("Soľ") && b.fuzzy("Olej") && b.ingredients.size == 6)
 
+    // D3 (1.69.2): plátok a vrecko ako mäkké miery aj v importe
+    val d3 = RecipeImport.parse("Toast\n2 plátky šunky\n1 vrecko prášku do pečiva\n2 vrecúška vanilkového cukru")
+    check("D3: plátky a vrecko v importe", d3.ingredients.any { it.unit == "plátok" && it.amount == 2.0 } && d3.ingredients.count { it.unit == "vrecko" } == 2)
     val c = RecipeImport.parse("Cestoviny s paradajkami 🍝\n🍅 400 g paradajok\n🧄 2 strúčiky cesnaku\n🍝 250 g špagiet\n🧂 soľ, korenie\n🫒 3 PL olivového oleja")
     check("emoji odrážky a názov bez emoji", c.title == "Cestoviny s paradajkami" && c.has("Paradajky", 400.0, "g") && c.has("Špagety", 250.0, "g"))
     check("emoji: „soľ, korenie“ sú dve suroviny", c.fuzzy("Soľ") && c.fuzzy("Korenie"))
@@ -178,6 +181,13 @@ fun main() {
 
     // zhoda so zásobami: názvy z importu sa spoja s tým, čo už appka pozná
     check("import sa zhoduje so zásobou cez key", Meals.key(RecipeImport.parseLine("500 g zemiakov")!!.name) == Meals.key("Zemiaky") && Meals.key(RecipeImport.parseLine("1 kg cukru")!!.name) == Meals.key("Cukor"))
+
+    // N6 (1.68.3): odkaz cez https, znaková sada stránky
+    check("http:// sa zmení na https://", RecipeImport.secureUrl("http://varecha.pravda.sk/recepty/x") == "https://varecha.pravda.sk/recepty/x")
+    check("https:// ostane", RecipeImport.secureUrl("https://a.sk/r") == "https://a.sk/r")
+    check("charset windows-1250 z hlavičky", sk.domov.ovladanie.Http.charsetOf("text/html; charset=windows-1250").name() == "windows-1250")
+    check("bez charsetu UTF-8", sk.domov.ovladanie.Http.charsetOf("text/html") == Charsets.UTF_8 && sk.domov.ovladanie.Http.charsetOf(null) == Charsets.UTF_8)
+    check("neznámy charset → UTF-8", sk.domov.ovladanie.Http.charsetOf("text/html; charset=\"nic-take\"") == Charsets.UTF_8)
 
     println("RecipeImportTest OK")
 }

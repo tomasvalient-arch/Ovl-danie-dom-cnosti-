@@ -6,9 +6,21 @@ import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.AssistChip
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,7 +30,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -43,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,24 +83,34 @@ fun weatherIcon(i: WeatherIcon): ImageVector = when (i) {
     WeatherIcon.STORM -> Sym.thunderstorm
 }
 
-/** Kompaktná karta počasia na hlavnej obrazovke. Ťuknutie = hodiny, podržanie = nastavenie. */
+/** Kompaktná karta počasia na hlavnej obrazovke. Ťuknutie = hodiny, ťuknutie na deň = rozpis toho dňa, podržanie = nastavenie. */
 @Composable
 fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonInfo? = null) {
     val ui by weather.ui.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var expanded by remember { mutableStateOf(false) }
+    // 1.69.3: otvorený rozpis a vybraný deň – len v pamäti (nie rememberSaveable). Po odchode z Domova (iná stránka
+    // alebo karta) sa stav zahodí, pri odchode z appky/zhasnutí obrazovky (ON_STOP) a pri návrate (ON_START) sa deň vráti
+    // na dnes a po polnoci výber neplatí (WeatherDays.effective) – karta nikdy neostane „o 3 dni dopredu“.
+    var card by remember { mutableStateOf(WeatherDays.Card(pick = null, expanded = false)) }
+    val expanded = card.expanded
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_STOP || e == Lifecycle.Event.ON_START) card = WeatherDays.reset(card)
+        }
+        lifecycle.addObserver(obs)
+        onDispose { lifecycle.removeObserver(obs) }
+    }
     // text „aktualizované pred X min“: obnoviť pri návrate do appky a potom raz za minútu, len kým je appka na obrazovke
     val now = rememberNow(60_000)
     var locError by remember { mutableStateOf<String?>(null) }
     var locating by remember { mutableStateOf(false) }
-    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            locating = true
-            scope.launch(LogOnError) { locError = weather.usePhoneLocation(); locating = false }
-        } else {
-            locError = "Bez povolenia na polohu – vyber mesto ručne."
-        }
+    // 1.69.8: povolenie sa pýta až tu (nie pri štarte appky). Aj po odmietnutí sa poloha odhadne podľa IP adresy.
+    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        weather.markAsked()
+        locating = true
+        scope.launch(LogOnError) { locError = weather.useAuto(); locating = false }
     }
     if (!ui.settings.visible) return
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -101,7 +123,7 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text("Počasie", style = MaterialTheme.typography.titleMedium)
-                    Text("Vyber miesto a počasie sa ukáže tu.", style = MaterialTheme.typography.bodySmall, color = muted)
+                    Text("Poloha sa zistí automaticky (približne, bez GPS), alebo vyber mesto.", style = MaterialTheme.typography.bodySmall, color = muted)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -109,11 +131,11 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
                     locError = null
                     if (WeatherController.hasLocationPermission(context)) {
                         locating = true
-                        scope.launch(LogOnError) { locError = weather.usePhoneLocation(); locating = false }
+                        scope.launch(LogOnError) { locError = weather.useAuto(); locating = false }
                     } else {
                         askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
                     }
-                }, enabled = !locating, modifier = Modifier.weight(1f)) { Text(if (locating) "Zisťujem…" else "Poloha telefónu", maxLines = 1) }
+                }, enabled = !locating && !ui.locating, modifier = Modifier.weight(1f)) { Text(if (locating || ui.locating) "Zisťujem…" else "Zistiť polohu", maxLines = 1) }
                 FilledTonalButton(onClick = onSettings, modifier = Modifier.weight(1f)) { Text("Vybrať mesto", maxLines = 1) }
             }
             locError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
@@ -127,7 +149,7 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
-        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).combinedClickable(onClick = { expanded = !expanded }, onLongClick = onSettings),
+        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).combinedClickable(onClick = { card = WeatherDays.toggle(card) }, onLongClick = onSettings),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (f == null) {
@@ -145,7 +167,8 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
                 return@Column
             }
             val kind = Wmo.of(f.now.code, f.now.isDay)
-            val today = WeatherPolicy.today(f)
+            val todayDate = WeatherDays.today(f, now)
+            val today = f.days.firstOrNull { it.date == todayDate } ?: WeatherPolicy.today(f)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(weatherIcon(kind.icon), contentDescription = kind.text, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
                 Spacer(Modifier.width(10.dp))
@@ -165,18 +188,33 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
             }
             val extra = listOfNotNull(
                 f.now.feels?.let { "Pocitovo ${WeatherPolicy.temp(it)}" },
-                f.now.wind?.let { "Vietor ${it.roundToInt()} km/h" },
+                WeatherFmt.windNow(f.now.wind, f.now.windDir),
                 today?.precip?.let { "Zrážky $it %" },
             )
             if (extra.isNotEmpty()) Text(extra.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = muted)
             moon?.let { MoonLine(it, compact = true) }
 
-            val days = WeatherPolicy.nextDays(f)
+            // pás: dnes + 5 dní; ťuknutie na deň otvorí jeho hodinový rozpis (1.69.3)
+            val days = WeatherDays.strip(f, todayDate)
+            val dates = days.map { it.date }
+            val shown = WeatherDays.effective(card.pick, todayDate, dates)
             if (days.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     days.forEach { d ->
-                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(WeatherPolicy.dayName(d.date, f.now.time.take(10)), style = MaterialTheme.typography.labelMedium, color = muted)
+                        val sel = expanded && d.date == shown
+                        Column(
+                            Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                                .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                                .combinedClickable(onClickLabel = "Rozpis dňa", onLongClick = onSettings) {
+                                    card = WeatherDays.tap(card, d.date, todayDate, dates)
+                                }
+                                .semantics { selected = sel }
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(WeatherPolicy.dayName(d.date, todayDate), style = MaterialTheme.typography.labelMedium,
+                                color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else muted,
+                                fontWeight = if (sel) FontWeight.Bold else null)
                             val k = Wmo.of(d.code)
                             Icon(weatherIcon(k.icon), contentDescription = k.text, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
                             Text(WeatherPolicy.temp(d.max), style = MaterialTheme.typography.labelLarge)
@@ -187,16 +225,44 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
             }
             if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    WeatherPolicy.nextHours(f).forEach { h ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(h.time.drop(11).take(5), style = MaterialTheme.typography.labelSmall, color = muted)
-                            val k = Wmo.of(h.code, h.isDay)
-                            Icon(weatherIcon(k.icon), contentDescription = k.text, modifier = Modifier.size(20.dp))
-                            Text(WeatherPolicy.temp(h.temp), style = MaterialTheme.typography.labelLarge)
-                            Text(h.precip?.takeIf { it > 0 }?.let { "$it %" } ?: " ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                val isToday = shown == todayDate
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(WeatherDays.title(shown, todayDate), style = MaterialTheme.typography.titleSmall)
+                        val sub = if (isToday) "Najbližších ${WeatherDays.TODAY_HOURS} hodín" else days.firstOrNull { it.date == shown }?.let { WeatherDays.summary(it) }
+                        sub?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
+                    }
+                    if (!isToday) AssistChip(onClick = { card = WeatherDays.reset(card) }, label = { Text("Dnes") })
+                }
+                val hours = WeatherDays.detailHours(f, shown, todayDate, WeatherDays.hourKey(f, now))
+                if (hours.isEmpty()) {
+                    Text("Pre tento deň nie sú hodinové údaje.", style = MaterialTheme.typography.bodySmall, color = muted)
+                } else key(shown) {
+                    val hasRain = hours.any { WeatherFmt.mm(it.rain) != null }
+                    val hasWind = hours.any { it.wind != null }
+                    val hasGust = hours.any { WeatherFmt.gustShort(it.wind, it.gust) != null }
+                    // iný deň: celý deň po hodinách, posunuté na 6:00 (noc je naľavo)
+                    val list = rememberLazyListState(initialFirstVisibleItemIndex = if (isToday) 0 else minOf(6, hours.lastIndex))
+                    LazyRow(state = list, horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        items(hours, key = { it.time }) { h ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(h.time.drop(11).take(5), style = MaterialTheme.typography.labelSmall, color = muted)
+                                val k = Wmo.of(h.code, h.isDay)
+                                Icon(weatherIcon(k.icon), contentDescription = k.text, modifier = Modifier.size(20.dp))
+                                Text(WeatherPolicy.temp(h.temp), style = MaterialTheme.typography.labelLarge)
+                                Text(h.precip?.takeIf { it > 0 }?.let { "$it %" } ?: " ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                // 1.69.4: zrážky v mm (len > 0), vietor km/h + smer, nárazy len výrazné; prázdne riadky drží výšku stĺpcov rovnakú
+                                if (hasRain) Text(WeatherFmt.mm(h.rain) ?: " ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                                if (hasWind) Text(WeatherFmt.windShort(h.wind, h.windDir) ?: " ", style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1)
+                                if (hasGust) Text(WeatherFmt.gustShort(h.wind, h.gust) ?: " ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, maxLines = 1)
+                            }
                         }
                     }
+                    if (hasWind || hasRain) Text(
+                        listOfNotNull("% = pravdepodobnosť zrážok", "mm = zrážky za hodinu".takeIf { hasRain },
+                            "vietor v km/h a odkiaľ fúka".takeIf { hasWind }, "n. = nárazy".takeIf { hasGust }).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall, color = muted,
+                    )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -210,30 +276,40 @@ fun WeatherCard(weather: WeatherController, onSettings: () -> Unit, moon: MoonIn
                 Text(if (expanded) "menej" else "po hodinách", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
             ui.error?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
+            // 1.69.8: odhad podľa IP adresy môže byť väčšie mesto – jemná ponuka presnejšej polohy (raz, potom už len v nastavení)
+            if (ui.mode == WeatherMode.AUTO && ui.fix?.source == FixSource.IP && !ui.asked && !WeatherController.hasLocationPermission(context)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Poloha je odhad podľa IP adresy.", style = MaterialTheme.typography.labelSmall, color = muted, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION) }) { Text("Presnejšie", style = MaterialTheme.typography.labelMedium) }
+                }
+            }
+            locError?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
         }
     }
 }
 
 
-/** Nastavenie počasia: miesto (poloha telefónu alebo mesto), zobrazenie karty. */
+/** Nastavenie počasia: miesto (automatická približná poloha alebo ručne vybrané mesto), zobrazenie karty. */
 @Composable
 fun WeatherSettingsScreen(weather: WeatherController, onBack: () -> Unit) {
     val ui by weather.ui.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Place>?>(null) }
     var searching by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
     var locating by remember { mutableStateOf(false) }
 
-    fun phone() {
+    fun auto() {
         locating = true
         error = null
-        scope.launch(LogOnError) { error = weather.usePhoneLocation(); locating = false }
+        scope.launch(LogOnError) { error = weather.useAuto(); locating = false }
     }
-    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) phone() else error = "Bez povolenia na polohu – vyber mesto ručne."
+    // povolenie na približnú polohu: pýta sa len po ťuknutí na tlačidlo; aj po odmietnutí ostane odhad podľa IP adresy
+    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        weather.markAsked()
+        auto()
     }
     fun search() {
         if (searching) return
@@ -245,7 +321,7 @@ fun WeatherSettingsScreen(weather: WeatherController, onBack: () -> Unit) {
         }
     }
 
-    SettingsSubPage("Počasie", onBack, subtitle = "Miesto na karte Domov") {
+    SettingsSubPage("Počasie", onBack, subtitle = "Automatická poloha alebo vybrané mesto") {
             DomovCard {
                 SettingRow(
                     icon = Sym.partlyCloudyDay,
@@ -255,24 +331,49 @@ fun WeatherSettingsScreen(weather: WeatherController, onBack: () -> Unit) {
                 Text(
                     "Miesto: " + when {
                         ui.location == null -> "nevybraté"
-                        ui.settings.source == WeatherSource.NONE -> "Domov (poloha zo západu slnka v Automatike)"
+                        ui.mode == WeatherMode.MANUAL -> ui.location!!.name
+                        ui.fix == null && ui.settings.source == WeatherSource.NONE -> "Domov (poloha zo západu slnka v Automatike)"
                         else -> ui.location!!.name
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text("Teplota v °C, vietor v km/h.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            SectionLabel("Poloha telefónu")
+            SectionLabel("Poloha")
             DomovCard {
-                InfoHint("Appka si raz zistí približnú polohu (na ~1 km). Polohu na pozadí nesleduje.")
-                FilledTonalButton(onClick = {
-                    if (WeatherController.hasLocationPermission(context)) phone() else askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
-                }, enabled = !locating, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Sym.myLocation, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
-                    Text(if (locating) "Zisťujem polohu…" else "Použiť polohu telefónu")
+                val hasPermission = WeatherController.hasLocationPermission(context)
+                DialogOption(
+                    title = "Automaticky",
+                    selected = ui.mode == WeatherMode.AUTO,
+                    caption = if (ui.locating || locating) "Zisťujem polohu…" else WeatherAuto.status(ui.mode, ui.fix, hasPermission),
+                ) { if (ui.mode != WeatherMode.AUTO && !locating) auto() }
+                DialogOption(
+                    title = "Vybrané mesto",
+                    selected = ui.mode == WeatherMode.MANUAL,
+                    caption = if (ui.settings.source == WeatherSource.CITY && ui.settings.name.isNotBlank()) ui.settings.name else "Vyhľadaj mesto nižšie",
+                ) { if (ui.mode != WeatherMode.MANUAL && !weather.useManual()) error = "Najprv vyhľadaj mesto nižšie." }
+                InfoHint(
+                    "Appka zistí len približnú polohu – mesto alebo obec – podľa mobilnej siete a WiFi. GPS sa nepoužíva a poloha " +
+                        "sa nesleduje na pozadí; obnovuje sa najviac raz za 45 minút, spolu s počasím. Ak ti Android 12 alebo novší " +
+                        "ponúkne „Presná“ a „Približná“, stačí „Približná“. Bez povolenia sa poloha odhadne podľa IP adresy – cez " +
+                        "mobilné dáta to môže byť väčšie mesto v okolí; vtedy radšej vyber mesto ručne."
+                )
+                if (ui.mode == WeatherMode.AUTO) {
+                    FilledTonalButton(onClick = {
+                        if (hasPermission) auto() else askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }, enabled = !locating && !ui.locating, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Sym.myLocation, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                        Text(if (locating || ui.locating) "Zisťujem polohu…" else if (hasPermission) "Zistiť polohu znova" else "Povoliť približnú polohu")
+                    }
+                    if (!hasPermission && ui.asked) {
+                        Text(
+                            "Ak sa okno s povolením neukáže, zapni polohu v telefóne: Nastavenia → Aplikácie → Domov → Povolenia → Poloha → Približná.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
-            SectionLabel("Mesto")
+            SectionLabel("Mesto ručne")
             DomovCard {
                 DomovTextField(
                     value = query,
@@ -298,6 +399,7 @@ fun WeatherSettingsScreen(weather: WeatherController, onBack: () -> Unit) {
                 }
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
-            InfoHint("Údaje o počasí: Open-Meteo.com (CC BY 4.0), bez registrácie. Obnovujú sa najviac raz za 30 minút; bez internetu sa ukáže posledné uložené počasie.")
+            InfoHint("Údaje o počasí: Open-Meteo.com (CC BY 4.0), bez registrácie. Obnovujú sa najviac raz za 30 minút; bez internetu sa ukáže posledné uložené počasie. " +
+                "Odhad polohy podľa IP adresy: ipwho.is (záložne geojs.io, ipapi.co); názov mesta, ak ho telefón nevie určiť: OpenStreetMap Nominatim (posiela sa len poloha na ~1 km).")
     }
 }

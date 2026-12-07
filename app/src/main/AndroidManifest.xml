@@ -14,12 +14,18 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- presné pripomienky udalostí (kalendár): Android 13+ USE_EXACT_ALARM, Android 12 SCHEDULE_EXACT_ALARM -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- len na jednorazové zistenie polohy pre výpočet západu slnka (nepovinné, nie na pozadí) -->
+    <!-- len približná poloha (mesto/obec, bez GPS a bez ACCESS_FINE_LOCATION): automatické miesto počasia a západ slnka
+         (nepovinné, pýta sa až na obrazovke počasia, nie na pozadí) -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- len na naskenovanie QR kódu pri pripojení k domácnosti (Android sa spýta až vtedy) -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- odomknutie trezora Heslá odtlačkom (nepovinné; systémové okno s odtlačkom, appka odtlačok nevidí) -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -33,6 +39,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -124,6 +131,7 @@
         <activity
             android:name=".ShoppingQuickAddActivity"
             android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
@@ -193,6 +201,7 @@
             </intent-filter>
         </receiver>
 
+        <!-- exportovaný len kvôli BOOT_COMPLETED / MY_PACKAGE_REPLACED; interné akcie idú cez PresenceAlarmReceiver -->
         <receiver
             android:name=".PresenceReceiver"
             android:exported="true">
@@ -201,6 +210,11 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- budíky automatiky a tlačidlo „Aj tak zhasnúť“: len explicitné PendingIntenty tejto appky -->
+        <receiver
+            android:name=".PresenceAlarmReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

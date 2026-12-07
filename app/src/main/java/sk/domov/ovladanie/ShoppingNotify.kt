@@ -130,6 +130,7 @@ object ShoppingNotify {
             val open = PendingIntent.getActivity(
                 c, REQ_OPEN,
                 Intent(c, MainActivity::class.java)
+                    .setData(MainActivity.openUri("shopping-shared"))
                     .putExtra(MainActivity.EXTRA_PAGE, "shopping-shared")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

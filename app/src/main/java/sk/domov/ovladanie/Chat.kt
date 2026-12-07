@@ -29,9 +29,17 @@ object Chat {
     const val STATUS_PENDING = "pending"
     const val STATUS_SENT = "sent"
     const val STATUS_FAILED = "failed"
+    /** Správa sa nedá odoslať nikdy (príliš dlhá, chýba príloha, server ju odmietol): už sa neskúša a neblokuje ďalšie. */
+    const val STATUS_REJECTED = "rejected"
     /** Verejný ntfy.sh berie prílohu do 15 728 640 B; necháme rezervu na hlavičku šifry. */
     const val MAX_ATTACH = 15_000_000
-    const val MAX_META_PLAIN = 2400
+    /**
+     * ntfy.sh berie text správy najviac 4 096 B (dlhší uloží ako prílohu a príjemca by dostal namiesto tokenu
+     * „You received a file…“). Šifrovaný token (Base64) preto držíme pod týmto limitom v bajtoch, nie v znakoch.
+     */
+    const val MAX_TOKEN_BYTES = 3900
+    /** Koľkokrát skúsiť správu, keď server odpovedá chybou 5xx, kým ju označíme ako neodoslanú. */
+    const val MAX_SEND_ATTEMPTS = 5
     /** Koľko bajtov príloh sa ešte zmestí do zálohy (limit súboru zálohy je 20 MB). */
     const val BACKUP_FILES_BUDGET = 8_000_000
     val VIDEO_EXT = setOf("mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "3g2", "mpeg", "mpg", "wmv", "flv", "ts")
@@ -75,6 +83,27 @@ object Chat {
         }
     }
 
+    /** Dĺžka tokenu z [encryptText] pre otvorený text s [plainBytes] bajtmi (MAGIC+verzia+nonce+tag, Base64 bez paddingu). */
+    fun tokenLength(plainBytes: Int): Int {
+        val raw = plainBytes + 18 + 16
+        return (raw * 4 + 2) / 3
+    }
+
+    /** Zmestí sa zašifrovaná obálka do jednej správy ntfy? */
+    fun fitsNtfy(plain: String): Boolean = tokenLength(plain.toByteArray(Charsets.UTF_8).size) <= MAX_TOKEN_BYTES
+
+    enum class SendResult { SENT, RETRY, REJECTED }
+
+    /**
+     * Čo robiť podľa odpovede servera: 2xx odoslané; 408/429/5xx (a žiadna odpoveď) skúsiť neskôr;
+     * ostatné 4xx (napr. 413 príliš veľké) server odmietol natrvalo.
+     */
+    fun classifyHttp(code: Int): SendResult = when {
+        code in 200..299 -> SendResult.SENT
+        code <= 0 || code == 408 || code == 429 || code >= 500 -> SendResult.RETRY
+        else -> SendResult.REJECTED
+    }
+
     fun encryptText(plain: String, key: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(encryptBytes(plain.toByteArray(Charsets.UTF_8), key))
 
@@ -116,6 +145,18 @@ object Chat {
 
     fun isShared(threadId: String): Boolean = threadId == THREAD_SHARED || threadId.isBlank()
 
+    /**
+     * Patrí prijatá správa do tohto telefónu? Spoločné vlákno áno; 1:1 vlákno `dm:A:B` len vtedy, keď je tento telefón
+     * ([self]) aj odosielateľ ([fromId]) jeho účastníkom. Neznáme vlákna sa zahodia. (Od 1.68.2: predtým tretí člen
+     * domácnosti cudzie 1:1 správy uložil a ukázal v notifikácii.)
+     */
+    fun isForMe(thread: String, self: String, fromId: String): Boolean {
+        if (isShared(thread)) return true
+        if (!thread.startsWith("dm:") || self.isBlank()) return false
+        val ids = thread.removePrefix("dm:").split(":")
+        return ids.size == 2 && self in ids && fromId in ids
+    }
+
     /** Pri dvoch členoch (ja + jeden ďalší) otvor tab rovno spoločný thread. */
     fun openSharedDirectly(otherCount: Int): Boolean = otherCount < 2
 
@@ -136,6 +177,14 @@ object Chat {
             .sortedByDescending { it.createdAt }
             .distinctBy { it.senderId }
             .map { it.senderName.ifBlank { "Telefón" } }
+
+    private val MSG_ID = Regex("^[A-Za-z0-9-]{1,64}$")
+
+    /** Id správy zo siete: len písmená, číslice a pomlčka (UUID z [newId]); iné (napr. „../“) sa zahodí. */
+    fun isValidMsgId(id: String): Boolean = MSG_ID.matches(id)
+
+    /** Časť názvu súboru prílohy z id: bez lomítok a bodiek, aby cesta nevyšla z priečinka chatu. */
+    fun safeFileId(id: String): String = id.replace(Regex("[^A-Za-z0-9-]"), "_").take(64).ifBlank { "x" }
 
     fun newId(): String {
         val b = ByteArray(16).also { SecureRandom().nextBytes(it) }
@@ -334,5 +383,191 @@ data class ChatMessage(
             if (a == null) return emptyList()
             return (0 until a.length()).mapNotNull { fromJson(a.optJSONObject(it) ?: return@mapNotNull null) }
         }
+    }
+}
+
+/**
+ * Opakované sťahovanie prílohy (fotka, súbor), ktorá sa pri príchode správy nestiahla (telefón bez siete, server
+ * nedostupný). Len lokálny stav telefónu – formát správ sa nemení. Prílohy na ntfy.sh vypršia (asi po 3 h), preto sa
+ * skúša skoro: 30 s, 2 min, 10 min, 30 min, 1 h; potom už len ručne („Stiahnuť znova“). 404/410 = príloha vypršala.
+ */
+data class AttachRetry(val url: String, val attempts: Int = 0, val nextAt: Long = 0L, val expired: Boolean = false) {
+    fun toJson(): JSONObject = JSONObject().put("u", url).put("n", attempts).put("t", nextAt).put("x", expired)
+
+    /** Adresa prílohy zatiaľ nie je známa – dohľadá sa na serveri podľa id správy ([AttachRetries.lookup]). */
+    val needsLookup: Boolean get() = url == LOOKUP
+
+    companion object {
+        const val LOOKUP = "lookup:"
+
+        fun fromJson(o: JSONObject?): AttachRetry? {
+            val u = o?.optString("u").orEmpty()
+            if (u.isBlank()) return null
+            return AttachRetry(u, o!!.optInt("n"), o.optLong("t"), o.optBoolean("x"))
+        }
+    }
+}
+
+object AttachRetries {
+    val DELAYS_MS = longArrayOf(30_000L, 120_000L, 600_000L, 1_800_000L, 3_600_000L)
+    val MAX_AUTO: Int get() = DELAYS_MS.size
+
+    /** Po neúspešnom pokuse: ďalší termín, alebo vypršanie (server prílohu už nemá). */
+    fun afterFailure(r: AttachRetry, now: Long, gone: Boolean): AttachRetry =
+        if (gone) r.copy(attempts = r.attempts + 1, expired = true)
+        else r.copy(attempts = r.attempts + 1, nextAt = now + DELAYS_MS[r.attempts.coerceIn(0, DELAYS_MS.size - 1)])
+
+    /** Má sa teraz skúsiť automaticky? */
+    fun due(r: AttachRetry, now: Long): Boolean = !r.expired && r.attempts < MAX_AUTO && now >= r.nextAt
+
+    /**
+     * Stav bubliny fotky/súboru (S3, 1.69.2): [label] = text namiesto prílohy (null = príloha je v telefóne),
+     * [button] = ukázať „Stiahnuť znova“. Bez záznamu o opakovaní (staré správy, obnova zo zálohy bez súboru, moja
+     * fotka, ktorej súbor zmizol) už nie „sťahuje sa…“ navždy, ale chyba s tlačidlom.
+     */
+    data class Bubble(val label: String?, val button: Boolean)
+
+    fun bubble(r: AttachRetry?, fileMissing: Boolean, mine: Boolean, photo: Boolean): Bubble = when {
+        !fileMissing -> Bubble(null, false)
+        r != null -> Bubble(label(r, photo), canRetry(r))
+        mine -> Bubble(if (photo) "Fotka nie je v telefóne" else "Súbor nie je v telefóne", true)
+        else -> Bubble(if (photo) "Fotku sa nepodarilo stiahnuť" else "Súbor sa nepodarilo stiahnuť", true)
+    }
+
+    /** „Stiahnuť znova“ bez záznamu: adresa prílohy sa najprv dohľadá na serveri podľa id správy. */
+    fun lookup(now: Long): AttachRetry = AttachRetry(AttachRetry.LOOKUP, attempts = 0, nextAt = now)
+
+    /** Dohľadanie nenašlo správu na serveri (ntfy drží správy ~12 h): ako vypršaná príloha, tlačidlo ostáva. */
+    fun lookupMissing(r: AttachRetry): AttachRetry = r.copy(attempts = r.attempts + 1, expired = true)
+
+    /** Ako dlho držať záznam, s ktorým sa už automaticky nič nerobí (vypršaný / po 5 pokusoch) – S9. */
+    const val KEEP_DONE_MS = 7L * 24 * 3600 * 1000
+
+    /** Záznam sa môže zmazať: automaticky sa už neskúša a od správy aj posledného pokusu prešlo [KEEP_DONE_MS]. */
+    fun prune(r: AttachRetry, msgCreatedAt: Long, now: Long): Boolean =
+        (r.expired || r.attempts >= MAX_AUTO) && now - maxOf(msgCreatedAt, r.nextAt) > KEEP_DONE_MS
+
+    /** Koľko príloh sa skúsi v jednom kole (S1, 1.69.2) – aby jedno kolo netrvalo minúty. */
+    const val BATCH = 3
+
+    /** Id príloh na rade v tomto kole: najskorší termín prvý, najviac [max]. */
+    fun batch(all: Map<String, AttachRetry>, now: Long, max: Int = BATCH): List<String> =
+        all.entries.filter { due(it.value, now) }.sortedBy { it.value.nextAt }.take(max).map { it.key }
+
+    /** Ťuknutie na „Stiahnuť znova“: skúsiť hneď (aj po vypršaní – server mohol mať dlhší limit). */
+    fun manual(r: AttachRetry, now: Long): AttachRetry = r.copy(attempts = 0, nextAt = now, expired = false)
+
+    /** Kedy najskôr treba skúsiť znova (pre naplánovanie), alebo null, ak už nič automaticky. */
+    fun nextDue(list: Collection<AttachRetry>): Long? = list.filter { !it.expired && it.attempts < MAX_AUTO }.minOfOrNull { it.nextAt }
+
+    /** Text v bubline namiesto chýbajúcej prílohy. */
+    fun label(r: AttachRetry?, photo: Boolean): String = when {
+        r == null || (r.attempts == 0 && !r.expired) -> if (photo) "Fotka sa sťahuje…" else "Súbor sa sťahuje…"
+        r.expired -> "Príloha na serveri vypršala"
+        r.attempts >= MAX_AUTO -> "Nepodarilo sa stiahnuť"
+        else -> "Sťahovanie zlyhalo, skúsim znova"
+    }
+
+    /** Ukázať tlačidlo „Stiahnuť znova“ (aspoň jeden pokus zlyhal). */
+    fun canRetry(r: AttachRetry?): Boolean = r != null && (r.attempts > 0 || r.expired)
+
+    /** ntfy `since` po výpadku: uložené id, a keď ho server nepozná (400), čas poslednej správy mínus rezerva. */
+    fun sinceFallback(lastTimeSec: Long): String = if (lastTimeSec > 0) (lastTimeSec - 300).toString() else HouseSync.SINCE_DEFAULT
+}
+
+/**
+ * Kam [ChatIngest] ukladá prichádzajúcu správu (Android: [ChatStore], oznámenie, potvrdenie; v testoch falošné úložisko).
+ */
+interface ChatIngestSink {
+    val self: String
+    fun exists(id: String): Boolean
+    fun displayName(id: String): String
+    fun noteActivity()
+    fun addReader(msgId: String, readerId: String)
+    fun setAttachRetry(id: String, r: AttachRetry)
+    /** Uloží správu (upsert) a podľa otvoreného vlákna ju označí za prečítanú alebo upozorní. */
+    fun store(m: ChatMessage)
+    /** Posunie kurzor ntfy (id a čas poslednej udalosti). */
+    fun advanceCursor(id: String, timeSec: Long)
+    fun now(): Long
+}
+
+/**
+ * Spracovanie jedného riadku z ntfy (S2, 1.69.2): správa sa **najprv uloží** (príloha len ako záznam na stiahnutie,
+ * „sťahuje sa…“) a až **potom** sa posunie kurzor `since`. Keby proces zanikol medzi tým, server správu pošle znova
+ * a duplikát sa zahodí podľa id. Sťahovanie prílohy uloženie nikdy nezdrží – robí ho volajúci podľa vráteného id.
+ */
+object ChatIngest {
+    /**
+     * Adresa prílohy správy [msgId] v odpovedi ntfy (`poll=1`, riadky JSON) – pre „Stiahnuť znova“ bez záznamu (S3).
+     * Hľadá aj vlastné správy (ntfy ich vracia rovnako). Null = server správu už nemá.
+     */
+    fun findAttachmentUrl(body: String, aes: ByteArray, msgId: String): String? {
+        for (line in body.lineSequence()) {
+            if (line.isBlank()) continue
+            val msg = try { JSONObject(line) } catch (_: Exception) { continue }
+            val url = msg.optJSONObject("attachment")?.optString("url").orEmpty()
+            if (url.isBlank()) continue
+            val token = msg.optString("message")
+            if (token.isBlank()) continue
+            val wire = Chat.decryptText(token, aes)?.let { Chat.parse(it) } ?: continue
+            if (wire.id == msgId) return url
+        }
+        return null
+    }
+
+    /** Vráti id uloženej správy, ktorej prílohu treba stiahnuť, inak null. */
+    fun handle(line: String, aes: ByteArray, sink: ChatIngestSink): String? {
+        if (line.isBlank()) return null
+        val msg = try { JSONObject(line) } catch (_: Exception) { return null }
+        if (msg.optString("event") !in listOf("", "message")) return null
+        try {
+            return store(msg, aes, sink)
+        } finally {
+            val id = msg.optString("id").trim()
+            if (id.isNotEmpty()) sink.advanceCursor(id, msg.optLong("time"))
+        }
+    }
+
+    private fun store(msg: JSONObject, aes: ByteArray, sink: ChatIngestSink): String? {
+        val token = msg.optString("message")
+        if (token.isBlank() || Chat.looksLikePlaintextLeak(token)) return null
+        val plain = Chat.decryptText(token, aes) ?: return null
+        val wire = Chat.parse(plain) ?: return null
+        if (wire.fromId == sink.self) return null
+        // platná správa zašifrovaná naším kľúčom od iného telefónu: domácnosť žije
+        sink.noteActivity()
+        // 1:1 rozhovor iných dvoch členov: neukladať, neupozorňovať, nepotvrdzovať
+        if (!Chat.isForMe(wire.thread, sink.self, wire.fromId)) return null
+        if (wire.type == Chat.TYPE_RECEIPT) {
+            if (wire.receiptFor.isNotBlank()) sink.addReader(wire.receiptFor, wire.fromId)
+            return null
+        }
+        if (!Chat.isValidMsgId(wire.id)) return null
+        if (sink.exists(wire.id)) return null
+        val url = msg.optJSONObject("attachment")?.optString("url").orEmpty()
+        val needsFile = url.isNotBlank() && wire.kind in setOf(Chat.KIND_PHOTO, Chat.KIND_FILE)
+        // záznam prílohy pred správou (oba pod zámkom volajúceho): opakovanie nenájde záznam bez správy (S7)
+        if (needsFile) sink.setAttachRetry(wire.id, AttachRetry(url))
+        sink.store(
+            ChatMessage(
+                id = wire.id,
+                thread = wire.thread.ifBlank { Chat.THREAD_SHARED },
+                senderId = wire.fromId,
+                senderName = wire.fromName.ifBlank { sink.displayName(wire.fromId) },
+                kind = wire.kind,
+                text = wire.text,
+                fileName = wire.fileName,
+                fileSize = wire.fileSize,
+                mime = wire.mime,
+                localPath = "",
+                createdAt = if (wire.at > 0) wire.at else sink.now(),
+                status = Chat.STATUS_SENT,
+                mine = false,
+                readers = emptyList(),
+                incomingRead = false,
+            ),
+        )
+        return if (needsFile) wire.id else null
     }
 }

@@ -273,15 +273,20 @@ object Meals {
     private val UNIT_ALIASES = mapOf(
         "ks" to "ks", "kus" to "ks", "kusy" to "ks", "kusov" to "ks",
         "g" to "g", "gr" to "g", "gram" to "g", "gramy" to "g", "gramov" to "g",
+        "dag" to "g", "dkg" to "g",
         "kg" to "kg",
         "ml" to "ml",
-        "dcl" to "ml", "cl" to "ml",
+        "dcl" to "ml", "dl" to "ml", "cl" to "ml",
         "l" to "l", "lt" to "l", "liter" to "l", "litre" to "l", "litrov" to "l",
     )
 
     private val UNIT_SCALE = mapOf(
         "dcl" to 100.0,
+        "dl" to 100.0,
         "cl" to 10.0,
+        // dekagramy: „Syr 20 dkg“ = 200 g (od 1.68.3; import receptu ich poznal, nákup a zásoby nie)
+        "dag" to 10.0,
+        "dkg" to 10.0,
     )
 
     /** Neurčité množstvá: zobrazia sa ako sú, neskálujú sa, nejdú do nákupu ani sa neodpočítavajú. */
@@ -310,6 +315,9 @@ object Meals {
         SoftUnit("šálka", "šálka", "šálky", "šálok", "šálky"),
         SoftUnit("hlávka", "hlávka", "hlávky", "hláviek", "hlávky"),
         SoftUnit("kúsok", "kúsok", "kúsky", "kúskov", "kúska"),
+        // D3 (1.69.2)
+        SoftUnit("plátok", "plátok", "plátky", "plátkov", "plátka"),
+        SoftUnit("vrecko", "vrecko", "vrecká", "vreciek", "vrecka"),
     )
 
     /** Najčastejšie mäkké miery, ktoré ponúka editor receptu ako čipy (ostatné sa objavia, keď ich recept použije). */
@@ -323,12 +331,29 @@ object Meals {
         .flatMap { u -> listOf(u.one, u.few, u.many, u.frac).map { fold(it) to u } }
         .toMap()
 
-    /** Kanonický názov mäkkej miery („strúčiky“ → „strúčik“), alebo null. */
+    /**
+     * D3 (1.69.2): tvary zadané ručne v editore, ktoré import receptu už prevádzal (lyžica → PL, lyžička → ČL,
+     * hlavička → hlávka, vrecúško → vrecko). Predtým skončili ako „ks“ a zlučovali sa so zásobou v kusoch.
+     */
+    private val SOFT_ALIASES: Map<String, String> = buildMap {
+        listOf("lyzica", "lyzice", "lyzic", "lyzicu", "lyzicou", "lyziciach").forEach { put(it, "PL") }
+        listOf("lyzicka", "lyzicky", "lyziciek", "lyzicku", "lyzickou", "lyzickach").forEach { put(it, "ČL") }
+        listOf("hlavicka", "hlavicky", "hlaviciek", "hlavicku", "hlavickou").forEach { put(it, "hlávka") }
+        listOf("vrecusko", "vrecuska", "vrecusok", "vreckach").forEach { put(it, "vrecko") }
+    }
+
+    /** Kanonický názov mäkkej miery („strúčiky“ → „strúčik“, „polievková lyžica“ → „PL“), alebo null. */
     fun softLabel(unit: String): String? {
         val t = unit.trim().trimEnd('.')
         if (t.isEmpty()) return null
         SOFT_BY_LABEL[t.lowercase()]?.let { return it.label }
-        return SOFT_WORDS[fold(t)]?.label
+        val f = fold(t)
+        SOFT_WORDS[f]?.let { return it.label }
+        SOFT_ALIASES[f]?.let { return it }
+        // viac slov („polievková lyžica“, „čajová lyžička“, „malé vrecko“): rozhoduje posledné slovo
+        val last = f.substringAfterLast(' ')
+        if (last == f) return null
+        return SOFT_WORDS[last]?.label ?: SOFT_ALIASES[last]
     }
 
     fun isSoft(unit: String): Boolean = softLabel(unit) != null
@@ -630,6 +655,26 @@ object Meals {
      * a zapamätá sa ako obvyklé balenie. Bez množstva v názve („Mlieko“) sa pripočíta obvyklé balenie z minula;
      * ak ho nepoznáme a zásoba nie je v kusoch, zásoby sa nemenia (veľkosť balenia nevieme).
      */
+    /**
+     * Vráti späť pripočítanie z [addPurchased], keď sa odškrtnutie v nákupe zruší (do 1.68.2 sa „ťuk, späť, ťuk“
+     * pripočítalo dvakrát). [before] = zásoba pred nákupom (null = vznikla nákupom), [afterUpdatedAt] = čas zápisu nákupu.
+     * Ak sa zásoba medzitým zmenila (ručne, uvarením, z iného telefónu), nechá ju tak.
+     */
+    fun undoPurchased(
+        pantry: List<PantryItem>,
+        pantryId: String,
+        before: PantryItem?,
+        afterUpdatedAt: Long,
+        now: Long,
+        deviceId: String,
+    ): List<PantryItem> {
+        val current = pantry.firstOrNull { it.id == pantryId } ?: return pantry
+        if (current.updatedAt != afterUpdatedAt) return pantry
+        val restored = before?.copy(updatedAt = now, deviceId = deviceId)
+            ?: current.copy(deleted = true, updatedAt = now, deviceId = deviceId)
+        return pantry.map { if (it.id == pantryId) restored else it }
+    }
+
     fun addPurchased(pantry: List<PantryItem>, rawName: String, now: Long, deviceId: String): List<PantryItem> {
         val (parsed, explicit) = parseInternal(rawName)
         val name = parsed.name.ifBlank { rawName.trim() }

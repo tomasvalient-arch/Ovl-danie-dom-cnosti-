@@ -21,6 +21,9 @@
         <exclude domain="sharedpref" path="domov_evohome.xml" />
         <exclude domain="sharedpref" path="domov_pc.xml" />
         <exclude domain="sharedpref" path="domov_backup_auto.xml" />
+        <!-- zoznam zariadení: local keys sú zašifrované kľúčom z Keystore (enc1:), na novom telefóne by boli prázdne a
+             zariadenia by sa potichu nedali ovládať (od 1.68.3 sa nepresúva, prenesie ho záloha .domov) -->
+        <exclude domain="sharedpref" path="domov.xml" />
         <!-- dočasné údaje (stav zariadení, cache) netreba prenášať -->
         <exclude domain="sharedpref" path="domov_cache.xml" />
     </device-transfer>

@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package sk.domov.ovladanie
 
@@ -17,8 +17,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -73,7 +71,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -190,7 +187,7 @@ internal fun ShoppingScreen(onBack: () -> Unit, initialView: ShopView? = null) {
     var text by rememberSaveable { mutableStateOf("") }
     var added by remember { mutableStateOf(0) }
     var justSubmitted by remember { mutableStateOf<String?>(null) }
-    var editing by remember { mutableStateOf<ShopItem?>(null) }
+    var editing by rememberSaveable(stateSaver = Saveables.shopItem) { mutableStateOf<ShopItem?>(null) }
     var menuFor by remember { mutableStateOf<ShopItem?>(null) }
     var forgetting by remember { mutableStateOf<String?>(null) }
 
@@ -256,7 +253,6 @@ internal fun ShoppingScreen(onBack: () -> Unit, initialView: ShopView? = null) {
     val targetItems = items.filter { it.list == target }
     val rows = ShoppingList.arrange(visible)
     val suggestions = ShoppingHistory.suggest(history, text, targetItems)
-    val chips = if (text.isBlank()) ShoppingHistory.due(history, targetItems, System.currentTimeMillis()) else emptyList()
     val canClear = visible.any { it.done }
 
     fun addName(name: String) {
@@ -356,9 +352,6 @@ internal fun ShoppingScreen(onBack: () -> Unit, initialView: ShopView? = null) {
             ShopTargetRow(target = target, onSelect = { applyTarget(it) })
             if (suggestions.isNotEmpty()) {
                 ShoppingSuggestions(suggestions = suggestions, onPick = { submit(it.name) }, onForget = { forgetting = it.name })
-            }
-            if (chips.isNotEmpty()) {
-                ShoppingChips(chips = chips, onPick = { addName(it.name) }, onForget = { forgetting = it.name })
             }
             if (view == ShopView.BOTH) {
                 var drag by remember { mutableStateOf(0f) }
@@ -747,66 +740,6 @@ internal fun ShoppingSuggestions(
     }
 }
 
-/**
- * „Často kupuješ“ (keď je pole prázdne): veci, ktoré treba podľa doterajších nákupov kúpiť znova ([ShoppingHistory.due]).
- * Ťuknutím sa vec pridá, podržaním sa odstráni z návrhov. Sekcia sa dá zbaliť ťuknutím na nadpis (pamätá sa).
- */
-@Composable
-internal fun ShoppingChips(chips: List<ShopHistoryEntry>, onPick: (ShopHistoryEntry) -> Unit, onForget: (ShopHistoryEntry) -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val context = LocalContext.current
-    var collapsed by remember { mutableStateOf(ShoppingStore.chipsCollapsed(context)) }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(onClickLabel = if (collapsed) "Rozbaliť" else "Zbaliť") {
-                    collapsed = !collapsed
-                    ShoppingStore.setChipsCollapsed(context, collapsed)
-                }
-                .heightIn(min = 36.dp)
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "Často kupuješ · ${chips.size}",
-                style = MaterialTheme.typography.labelMedium,
-                color = scheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                Sym.chevronRight,
-                contentDescription = null,
-                tint = scheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp).rotate(if (collapsed) 0f else 90f),
-            )
-        }
-        if (!collapsed) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            chips.forEach { c ->
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(scheme.surfaceContainerLow)
-                        .border(1.dp, scheme.surfaceVariant, RoundedCornerShape(20.dp))
-                        .combinedClickable(
-                            onClickLabel = "Pridať do zoznamu",
-                            onLongClickLabel = "Odstrániť z návrhov",
-                            onLongClick = { onForget(c) },
-                            onClick = { onPick(c) },
-                        )
-                        .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Sym.add, contentDescription = null, tint = scheme.primary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(c.name, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = scheme.onSurface)
-                }
-            }
-        }
-    }
-}
-
 /** Potiahnutie riadku do ktorejkoľvek strany ho odstráni; pod riadkom sa ukáže červený pás s košom. */
 @Composable
 private fun SwipeToDelete(onDelete: () -> Unit, content: @Composable () -> Unit) {
@@ -913,7 +846,7 @@ private fun ShoppingItemRow(item: ShopItem, onToggle: () -> Unit, onEdit: () -> 
 /** Okno „Upraviť položku“ (podržaním riadku): nový názov, Uložiť / Zrušiť. */
 @Composable
 private fun RenameShopItemDialog(item: ShopItem, onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    var name by remember(item.id) { mutableStateOf(item.name) }
+    var name by rememberSaveable(item.id) { mutableStateOf(item.name) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val ok = ShoppingList.clean(name).isNotEmpty()

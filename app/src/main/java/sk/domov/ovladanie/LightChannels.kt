@@ -219,7 +219,46 @@ object LightChannels {
         val mixAllowed = model == "mix" || roles[ROLE_MIX] != null || mixLooksLikeTwoSources(category, name)
         if (model != "switches" && mixAllowed) detectMix(schema, values, roles, model == "mix")?.let { return it.copy(arriveAll = arriveAll) }
         if (model != "mix") detectSwitches(schema, values, roles, labels)?.let { return it.copy(arriveAll = arriveAll) }
+        if (model != "mix") detectDimmer(schema, values, labels, category)?.let { return it.copy(arriveAll = arriveAll) }
         return null
+    }
+
+    /**
+     * Rozsah jasu kanála [n] stmievača: najprv nastavený minimálny / maximálny jas zariadenia (brightness_min_n,
+     * brightness_max_n – stmievač pod minimum nesvieti alebo bliká), inak rozsah zo schémy, inak 10–1000.
+     * 1 % na posuvníku = nastavené minimum, 100 % = nastavené maximum.
+     */
+    fun dimRange(schema: Map<String, DpSchema>, values: Map<String, Any>, n: Int): Pair<Int, Int> {
+        val bright = codeDp(schema, "bright_value_$n")
+        val base = Bright.range(schema, bright) ?: (10 to 1000)
+        fun valueOf(vararg codes: String): Int? =
+            codeDp(schema, *codes)?.let { (values[it] as? Number)?.toInt() }?.takeIf { it in base.first..base.second }
+        val lo = valueOf("brightness_min_$n", "bright_min_$n") ?: base.first
+        val hi = valueOf("brightness_max_$n", "bright_max_$n") ?: base.second
+        return if (hi > lo) lo to hi else base
+    }
+
+    /**
+     * Zigbee / WiFi stmievač s jedným svetlom (kategória tgq: 1 switch_led_1, 2 bright_value_1, 3 brightness_min_1,
+     * 4 led_type_1, 5 brightness_max_1). Nemá režim (white/colour), preto ho bežné svetlo nespozná. Bez popisu
+     * z cloudu len pri kategórii tgq: 1 = vypínač, 2 = jas (10–1000), 3 a 5 = min. a max. jas.
+     */
+    private fun detectDimmer(schema: Map<String, DpSchema>, values: Map<String, Any>, labels: Map<String, String>, category: String): MultiLight? {
+        val indexed = schema.entries.mapNotNull { (dp, s) -> INDEXED_LED.matchEntire(s.code)?.let { it.groupValues[1].toInt() to dp } }
+            .filter { isSwitch(it.second, values, schema) }
+        val channel = if (indexed.size == 1 && codeDp(schema, "switch_led") == null && codeDp(schema, "work_mode") == null) {
+            val (n, dp) = indexed.first()
+            val bright = codeDp(schema, "bright_value_$n") ?: return null
+            val (lo, hi) = dimRange(schema, values, n)
+            LightChannel("led_$n", labels[dp] ?: "Hlavné svetlo", main = true, switchDp = dp, brightDp = bright, brightMin = lo, brightMax = hi)
+        } else if (schema.isEmpty() && category.trim().lowercase() == "tgq" && values["1"] is Boolean && values["2"] is Number) {
+            val lo = (values["3"] as? Number)?.toInt()?.takeIf { it in 10..999 } ?: 10
+            val hi = (values["5"] as? Number)?.toInt()?.takeIf { it in (lo + 1)..1000 } ?: 1000
+            LightChannel("led_1", labels["1"] ?: "Hlavné svetlo", main = true, switchDp = "1", brightDp = "2", brightMin = lo, brightMax = hi)
+        } else {
+            return null
+        }
+        return MultiLight(LightBackend.SWITCHES, powerDp = channel.switchDp, mixDp = null, channels = listOf(channel))
     }
 
     private fun detectMix(schema: Map<String, DpSchema>, values: Map<String, Any>, roles: Map<String, String>, forced: Boolean): MultiLight? {
@@ -301,8 +340,8 @@ object LightChannels {
                     main = isMain,
                     switchDp = dp,
                     brightDp = codeDp(schema, "bright_value_$n"),
-                    brightMin = schema[codeDp(schema, "bright_value_$n") ?: ""]?.min?.toInt() ?: 10,
-                    brightMax = schema[codeDp(schema, "bright_value_$n") ?: ""]?.max?.toInt() ?: 1000,
+                    brightMin = dimRange(schema, values, n).first,
+                    brightMax = dimRange(schema, values, n).second,
                     tempDp = codeDp(schema, "temp_value_$n"),
                     colourDp = codeDp(schema, "colour_data_$n"),
                     hasWhite = true,
@@ -355,6 +394,8 @@ object LightChannels {
             val st = read(ml, ch, values)
             if (!st.on) null else if (ch.main) "${shortName(ch)} ${st.percent} %" else shortName(ch)
         }
+        // stmievač s jedným svetlom: „Zapnuté · 40 %“
+        if (ml.channels.size == 1) return read(ml, ml.channels[0], values).let { if (!it.on) "Vypnuté" else if (ml.channels[0].hasBrightness) "Zapnuté · ${it.percent} %" else "Zapnuté" }
         return if (parts.isEmpty()) "Vypnuté" else "Zapnuté · " + parts.joinToString(" + ")
     }
 
@@ -506,8 +547,8 @@ object LightChannels {
 /** Vlastnosť z modelu vecí Tuya cloudu (/v2.0/cloud/thing/{id}/model) – obsahuje aj DP, ktoré v popise /v1.1 chýbajú. */
 data class ThingProp(val dp: Int, val code: String, val name: String, val type: String, val accessMode: String, val spec: String)
 
-/** Posledná hodnota z cloudu (/v2.0/cloud/thing/{id}/shadow/properties). */
-data class ShadowProp(val dp: Int, val code: String, val type: String, val value: Any?)
+/** Posledná hodnota z cloudu (/v2.0/cloud/thing/{id}/shadow/properties); [time] = kedy ju zariadenie nahlásilo (ms, 0 = nevieme). */
+data class ShadowProp(val dp: Int, val code: String, val type: String, val value: Any?, val time: Long = 0L)
 
 /** Údaje z Tuya cloudu do technického info (null = cloud nie je nastavený). */
 data class CloudTech(

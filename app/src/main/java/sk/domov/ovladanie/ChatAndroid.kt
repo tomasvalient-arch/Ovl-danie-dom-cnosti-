@@ -48,6 +48,7 @@ object ChatEngine {
     private val sendMutex = Mutex()
     private val listenLock = Any()
     private var listenJob: Job? = null
+    @Volatile private var listenConn: HttpURLConnection? = null
 
     @Volatile var syncing: Boolean = false
         private set
@@ -71,6 +72,8 @@ object ChatEngine {
         synchronized(listenLock) {
             listenJob?.cancel()
             listenJob = null
+            // zrušenie jobu neprebudí blokujúce readLine(): zavrieť aj spojenie (ako HouseSyncEngine)
+            runCatching { listenConn?.disconnect() }
         }
         startListening(c)
     }
@@ -118,9 +121,22 @@ object ChatEngine {
     suspend fun sendText(c: Context, thread: String, text: String): String? {
         val body = text.trim()
         if (body.isEmpty()) return "Správa je prázdna."
+        checkText(c, thread, body)?.let { return it }
         val msg = outgoing(c, thread, Chat.KIND_TEXT, body, "", 0, "", "")
         ChatStore.upsert(c, msg)
         return finishSend(c, msg.id)
+    }
+
+    /**
+     * Zmestí sa text do jednej správy ntfy (limit v bajtoch, diakritika a emoji zaberajú viac)? Vráti hlášku pre
+     * človeka, ak nie – volá sa ešte pred vymazaním rozpísaného textu, aby sa nestratil.
+     */
+    fun checkText(c: Context, thread: String, text: String): String? {
+        val body = text.trim()
+        if (body.isEmpty()) return null
+        val wire = wireOf(outgoing(c, thread, Chat.KIND_TEXT, body, "", 0, "", "", note = false))
+        if (Chat.fitsNtfy(Chat.pack(wire))) return null
+        return "Správa je príliš dlhá na odoslanie (emoji a diakritika zaberajú viac miesta). Rozdeľ ju na viac kratších správ."
     }
 
     suspend fun sendPhoto(c: Context, thread: String, uri: Uri): String? {
@@ -168,6 +184,7 @@ object ChatEngine {
         return try {
             flush(c)
             when (ChatStore.get(c, id)?.status) {
+                Chat.STATUS_REJECTED -> "Správu sa nedá odoslať (príliš dlhá, chýba príloha alebo ju server odmietol). Ostatné správy idú ďalej."
                 Chat.STATUS_FAILED -> "Správu sa nepodarilo odoslať."
                 Chat.STATUS_PENDING -> "Správu sa teraz nepodarilo odoslať. Ostane v poradí a skúsim to znova, keď bude spojenie."
                 else -> null
@@ -178,9 +195,9 @@ object ChatEngine {
         }
     }
 
-    private fun outgoing(c: Context, thread: String, kind: String, text: String, name: String, size: Long, mime: String, path: String): ChatMessage {
+    private fun outgoing(c: Context, thread: String, kind: String, text: String, name: String, size: Long, mime: String, path: String, note: Boolean = true): ChatMessage {
         val self = HouseholdStore.phoneId(c)
-        HouseholdStore.noteChatActivity(c)
+        if (note) HouseholdStore.noteChatActivity(c)
         return ChatMessage(
             id = Chat.newId(),
             thread = thread.ifBlank { Chat.THREAD_SHARED },
@@ -202,6 +219,20 @@ object ChatEngine {
 
     suspend fun flush(c: Context) {
         sendMutex.withLock { pollAndFlush(c) }
+        launchRetries(c)
+    }
+
+    /**
+     * S1 (1.69.2): nestiahnuté prílohy sa skúšajú až po odoslaní čakajúcich správ a mimo zámku odosielania, takže
+     * pomalé sťahovanie (až 75 s na prílohu) nezdrží moju správu ani ďalšie kolo. Súbeh stráži [retryRunning].
+     */
+    private fun launchRetries(c: Context) {
+        if (!active(c)) return
+        val app = c.applicationContext
+        scope.launch {
+            runCatching { retryAttachments(app, Chat.aesKey(HouseholdStore.key(app))) }
+                .onFailure { Log.w("Domov", "chat: opakované sťahovanie príloh", it) }
+        }
     }
 
     suspend fun pollAndFlush(c: Context) {
@@ -217,17 +248,40 @@ object ChatEngine {
                 Log.w("Domov", "chat: stiahnutie z ntfy zlyhalo", e)
             }
             for (m in ChatStore.pending(c)) {
-                val ok = try {
+                val result = try {
                     publish(c, topic, aes, m)
-                } catch (e: Exception) {
+                } catch (e: java.io.IOException) {
+                    // sieť (bez spojenia, timeout): ostáva v poradí, ďalšie skúšať nemá zmysel
                     Log.w("Domov", "chat: odoslanie zlyhalo, ostáva v poradí", e)
                     return
+                } catch (e: Exception) {
+                    // nečakaná chyba pri tejto správe: ráta sa ako pokus, aby nezablokovala poradie navždy
+                    Log.w("Domov", "chat: odoslanie zlyhalo", e)
+                    Chat.SendResult.RETRY
                 }
-                if (!ok) {
-                    ChatStore.markFailed(c, m.id)
-                    return
+                when (result) {
+                    Chat.SendResult.SENT -> {
+                        sendAttempts.remove(m.id)
+                        ChatStore.markSent(c, m.id)
+                    }
+                    Chat.SendResult.REJECTED -> {
+                        // natrvalo neodoslateľná (príliš dlhá, chýba súbor, 4xx): označiť a pokračovať s ďalšími
+                        Log.w("Domov", "chat: správa ${m.id} sa nedá odoslať, preskakujem ju")
+                        sendAttempts.remove(m.id)
+                        ChatStore.markRejected(c, m.id)
+                    }
+                    Chat.SendResult.RETRY -> {
+                        val n = (sendAttempts[m.id] ?: 0) + 1
+                        if (n >= Chat.MAX_SEND_ATTEMPTS) {
+                            sendAttempts.remove(m.id)
+                            ChatStore.markRejected(c, m.id)
+                            continue
+                        }
+                        sendAttempts[m.id] = n
+                        ChatStore.markFailed(c, m.id)
+                        return
+                    }
                 }
-                ChatStore.markSent(c, m.id)
             }
         } finally {
             syncing = false
@@ -243,6 +297,7 @@ object ChatEngine {
             }
             try {
                 sendMutex.withLock { pollAndFlush(c) }
+                launchRetries(c)
                 val key = HouseholdStore.key(c)
                 val topic = Chat.topic(key)
                 val aes = Chat.aesKey(key)
@@ -252,9 +307,11 @@ object ChatEngine {
                 try {
                     conn.requestMethod = "GET"
                     conn.connectTimeout = 15_000
-                    conn.readTimeout = 0
+                    // ntfy posiela keepalive asi každých 45 s; dlhšie ticho = mŕtve spojenie (zmena siete), pripojiť znova
+                    conn.readTimeout = 150_000
                     conn.useCaches = false
                     conn.setRequestProperty("User-Agent", userAgent())
+                    listenConn = conn
                     val code = conn.responseCode
                     if (code !in 200..299) {
                         delay(backoff)
@@ -270,6 +327,7 @@ object ChatEngine {
                     }
                 } finally {
                     conn.disconnect()
+                    if (listenConn === conn) listenConn = null
                 }
             } catch (_: Exception) {
                 delay(backoff)
@@ -283,7 +341,9 @@ object ChatEngine {
         val r = Http.send("GET", "$BASE/$topic/json?poll=1&since=$since", headers = mapOf("User-Agent" to userAgent()), connectMs = 12_000, readMs = 20_000)
         if (r.code == 400 && ChatStore.cursor(c).isNotBlank()) {
             ChatStore.setCursor(c, "")
-            val r2 = Http.send("GET", "$BASE/$topic/json?poll=1&since=${HouseSync.SINCE_DEFAULT}", headers = mapOf("User-Agent" to userAgent()), connectMs = 12_000, readMs = 20_000)
+            // id už server nepozná (po dlhšom výpadku): dobehnúť podľa času poslednej správy, nie len posledných 72 h
+            val fallback = AttachRetries.sinceFallback(ChatStore.cursorTime(c))
+            val r2 = Http.send("GET", "$BASE/$topic/json?poll=1&since=$fallback", headers = mapOf("User-Agent" to userAgent()), connectMs = 12_000, readMs = 20_000)
             if (r2.code in 200..299) r2.body.lineSequence().forEach { handleNtfyLine(c, aes, it) }
             return
         }
@@ -292,121 +352,208 @@ object ChatEngine {
 
     private val handleLock = Any()
 
-    /** Stream aj poll môžu dostať tú istú udalosť naraz; zámok bráni dvojitému uloženiu/oznámeniu. */
-    private fun handleNtfyLine(c: Context, aes: ByteArray, line: String) = synchronized(handleLock) {
-        handleNtfyLineLocked(c, aes, line)
+    /**
+     * Stream aj poll môžu dostať tú istú udalosť naraz; zámok bráni dvojitému uloženiu/oznámeniu.
+     * S2 (1.69.2): pod zámkom sa správa len uloží a posunie sa kurzor; príloha sa sťahuje až potom, mimo zámku.
+     */
+    private fun handleNtfyLine(c: Context, aes: ByteArray, line: String) {
+        val fetch = synchronized(handleLock) { ChatIngest.handle(line, aes, sink(c)) } ?: return
+        scope.launch { runCatching { fetchAttachment(c, aes, fetch) }.onFailure { Log.w("Domov", "chat: príloha", it) } }
     }
 
-    private fun handleNtfyLineLocked(c: Context, aes: ByteArray, line: String) {
-        if (line.isBlank()) return
-        val msg = try { JSONObject(line) } catch (_: Exception) { return }
-        if (msg.optString("event") !in listOf("", "message")) return
-        msg.optString("id").trim().takeIf { it.isNotEmpty() }?.let { ChatStore.setCursor(c, it) }
-        val token = msg.optString("message")
-        if (token.isBlank()) return
-        if (Chat.looksLikePlaintextLeak(token)) {
-            Log.w("Domov", "chat: správu bez šifry som zahodil")
-            return
+    private fun sink(c: Context) = object : ChatIngestSink {
+        override val self: String = HouseholdStore.phoneId(c)
+        override fun exists(id: String) = ChatStore.get(c, id) != null
+        override fun displayName(id: String) = displayName(c, id)
+        override fun noteActivity() = HouseholdStore.noteChatActivity(c)
+        override fun addReader(msgId: String, readerId: String) { ChatStore.addReader(c, msgId, readerId) }
+        override fun setAttachRetry(id: String, r: AttachRetry) = ChatStore.setAttachRetry(c, id, r)
+        override fun store(m: ChatMessage) {
+            ChatStore.upsert(c, m)
+            if (ChatStore.openThread(c) == m.thread) {
+                ChatStore.markThreadRead(c, m.thread).forEach { sendReceipt(c, it) }
+            } else {
+                notifyIncoming(c, m)
+            }
         }
-        val plain = Chat.decryptText(token, aes) ?: return
-        val wire = Chat.parse(plain) ?: return
-        val self = HouseholdStore.phoneId(c)
-        if (wire.fromId == self) return
-        // platná správa zašifrovaná naším kľúčom od iného telefónu: domácnosť žije, aj keď sa po WiFi nikdy nestretli
-        HouseholdStore.noteChatActivity(c)
-        if (wire.type == Chat.TYPE_RECEIPT) {
-            if (wire.receiptFor.isNotBlank()) ChatStore.addReader(c, wire.receiptFor, wire.fromId)
-            return
+        override fun advanceCursor(id: String, timeSec: Long) {
+            ChatStore.setCursor(c, id)
+            if (timeSec > 0) ChatStore.setCursorTime(c, timeSec)
         }
-        val existed = ChatStore.get(c, wire.id)
-        if (existed != null) return
-        var local = ""
-        val attach = msg.optJSONObject("attachment")?.optString("url").orEmpty()
-        if (attach.isNotBlank() && wire.kind in setOf(Chat.KIND_PHOTO, Chat.KIND_FILE)) {
-            local = downloadAttach(c, attach, aes, wire.id, wire.fileName, wire.kind)
-        }
-        val stored = ChatMessage(
-            id = wire.id,
-            thread = wire.thread.ifBlank { Chat.THREAD_SHARED },
-            senderId = wire.fromId,
-            senderName = wire.fromName.ifBlank { displayName(c, wire.fromId) },
-            kind = wire.kind,
-            text = wire.text,
-            fileName = wire.fileName,
-            fileSize = wire.fileSize,
-            mime = wire.mime,
-            localPath = local,
-            createdAt = if (wire.at > 0) wire.at else System.currentTimeMillis(),
-            status = Chat.STATUS_SENT,
-            mine = false,
-            readers = emptyList(),
-            incomingRead = false,
-        )
-        ChatStore.upsert(c, stored)
-        val open = ChatStore.openThread(c)
-        if (open == stored.thread) {
-            val unread = ChatStore.markThreadRead(c, stored.thread)
-            unread.forEach { sendReceipt(c, it) }
-        } else {
-            notifyIncoming(c, stored)
-        }
+        override fun now() = System.currentTimeMillis()
     }
 
-    private fun downloadAttach(c: Context, url: String, aes: ByteArray, id: String, name: String, kind: String): String {
-        val enc = File(c.cacheDir, "chat-att-$id.enc")
+    /** Výsledok sťahovania prílohy: cesta (prázdna = zlyhalo) a či ju server už nemá (404/410 alebo nedešifrovateľná). */
+    private class Download(val path: String, val gone: Boolean = false)
+
+    private fun downloadAttach(c: Context, url: String, aes: ByteArray, id: String, name: String, kind: String): Download {
+        val enc = File(c.cacheDir, "chat-att-${Chat.safeFileId(id)}.enc")
         return try {
             val code = Http.downloadTo(url, enc, headers = mapOf("User-Agent" to userAgent()))
-            if (code !in 200..299) return ""
+            if (code !in 200..299) return Download("", gone = code == 404 || code == 410)
             val raw = enc.readBytes()
-            val plain = Chat.decryptBytes(raw, aes) ?: return ""
+            val plain = Chat.decryptBytes(raw, aes) ?: return Download("", gone = true)
             val dest = ChatStore.fileFor(c, id, name.ifBlank { if (kind == Chat.KIND_PHOTO) "fotka.jpg" else "subor" })
             dest.writeBytes(plain)
-            dest.absolutePath
+            Download(dest.absolutePath)
         } catch (_: Exception) {
-            ""
+            Download("")
         } finally {
             enc.delete()
         }
     }
 
-    private fun publish(c: Context, topic: String, aes: ByteArray, m: ChatMessage): Boolean {
-        val wire = Chat.WireMsg(
-            type = Chat.TYPE_CHAT,
-            fromId = m.senderId,
-            fromName = m.senderName,
-            id = m.id,
-            thread = m.thread,
-            kind = m.kind,
-            text = m.text,
-            fileName = m.fileName,
-            fileSize = m.fileSize,
-            mime = m.mime,
-            at = m.createdAt,
-        )
-        val plain = Chat.pack(wire)
-        if (plain.length > Chat.MAX_META_PLAIN) return false
+    /** Prílohy, ktoré sa práve sťahujú (stream, poll aj opakovanie môžu chcieť tú istú naraz). */
+    private val downloading: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Jeden pokus o stiahnutie prílohy správy [id] podľa jej záznamu; výsledok zapíše do správy alebo do záznamu. */
+    private fun fetchAttachment(c: Context, aes: ByteArray, id: String) {
+        if (!downloading.add(id)) return
+        try {
+            var r = ChatStore.attachRetries(c)[id] ?: return
+            val m = ChatStore.get(c, id) ?: return
+            if (hasFile(m)) {
+                ChatStore.setAttachRetry(c, id, null)
+                return
+            }
+            if (r.needsLookup) {
+                // S3: správa bez záznamu (stará, obnovená zo zálohy, moja so zmiznutým súborom) – adresa zo servera
+                val url = try {
+                    lookupAttachmentUrl(c, aes, id)
+                } catch (e: Exception) {
+                    ChatStore.setAttachRetry(c, id, AttachRetries.afterFailure(r, System.currentTimeMillis(), gone = false))
+                    return
+                }
+                if (url == null) {
+                    ChatStore.setAttachRetry(c, id, AttachRetries.lookupMissing(r))
+                    return
+                }
+                r = r.copy(url = url)
+                ChatStore.setAttachRetry(c, id, r)
+            }
+            val dl = downloadAttach(c, r.url, aes, id, m.fileName, m.kind)
+            if (dl.path.isNotBlank()) {
+                ChatStore.setLocalPath(c, id, dl.path)
+                ChatStore.setAttachRetry(c, id, null)
+            } else {
+                ChatStore.setAttachRetry(c, id, AttachRetries.afterFailure(r, System.currentTimeMillis(), dl.gone))
+            }
+        } finally {
+            downloading.remove(id)
+            runCatching { scheduleRetry(c) }
+        }
+    }
+
+    /** Príloha je v telefóne (cesta aj súbor); moja fotka alebo obnovená správa môže mať cestu bez súboru. */
+    private fun hasFile(m: ChatMessage): Boolean = m.localPath.isNotBlank() && File(m.localPath).isFile
+
+    /** Všetko, čo server ešte drží (`since=all`), a v tom správa s id [id]; null = už ju nemá. */
+    private fun lookupAttachmentUrl(c: Context, aes: ByteArray, id: String): String? {
+        val topic = Chat.topic(HouseholdStore.key(c))
+        val r = Http.send("GET", "$BASE/$topic/json?poll=1&since=all", headers = mapOf("User-Agent" to userAgent()), connectMs = 12_000, readMs = 20_000)
+        if (r.code !in 200..299) throw java.io.IOException("ntfy ${r.code}")
+        return ChatIngest.findAttachmentUrl(r.body, aes, id)
+    }
+
+    private val retryRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Dotiahne prílohy, ktorým nadišiel čas (ručné „Stiahnuť znova“ nastaví termín na hneď). */
+    private fun retryAttachments(c: Context, aes: ByteArray) {
+        if (!retryRunning.compareAndSet(false, true)) return
+        try {
+            val now = System.currentTimeMillis()
+            val all = ChatStore.attachRetries(c)
+            for ((id, r) in all) {
+                val m = ChatStore.get(c, id)
+                if (m == null) {
+                    // správa zmazaná – záznam preč; pod zámkom príjmu, aby sa nezmazal záznam práve ukladanej správy (S7)
+                    synchronized(handleLock) { if (ChatStore.get(c, id) == null) ChatStore.setAttachRetry(c, id, null) }
+                } else if (hasFile(m) || AttachRetries.prune(r, m.createdAt, now)) {
+                    // S9: hotové alebo dávno vzdané záznamy nehromadiť (bublina potom ukáže chybu s „Stiahnuť znova“)
+                    ChatStore.setAttachRetry(c, id, null)
+                }
+            }
+            // najviac [AttachRetries.BATCH] naraz (najstaršie termíny); zvyšok o chvíľu ďalšie kolo cez scheduleRetry
+            for (id in AttachRetries.batch(all, now)) fetchAttachment(c, aes, id)
+        } finally {
+            retryRunning.set(false)
+        }
+        scheduleRetry(c)
+    }
+
+    private var retryJob: Job? = null
+
+    /** Kým proces beží, skúsiť ďalší termín presne; inak to zachytí periodická úloha alebo ďalšie pripojenie. */
+    private fun scheduleRetry(c: Context) {
+        val next = AttachRetries.nextDue(ChatStore.attachRetries(c).values) ?: return
+        val app = c.applicationContext
+        synchronized(listenLock) {
+            retryJob?.cancel()
+            retryJob = scope.launch {
+                delay((next - System.currentTimeMillis()).coerceIn(1_000L, 3_600_000L))
+                request(app)
+            }
+        }
+    }
+
+    /** Ručné „Stiahnuť znova“ na bubline. */
+    fun retryAttachment(c: Context, id: String) {
+        val app = c.applicationContext
+        val r = ChatStore.attachRetries(app)[id]
+        val now = System.currentTimeMillis()
+        // bez záznamu (S3): vytvoriť – adresa prílohy sa dohľadá na serveri
+        ChatStore.setAttachRetry(app, id, if (r != null) AttachRetries.manual(r, now) else AttachRetries.lookup(now))
+        // cez bežné kolo (pod zámkom odosielania): stav je „na rade hneď“, takže sa skúsi ako prvý
+        request(app)
+    }
+
+    /** Počet neúspešných pokusov so serverovou chybou (5xx) pre správu; len v pamäti, stačí na odblokovanie poradia. */
+    private val sendAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun wireOf(m: ChatMessage) = Chat.WireMsg(
+        type = Chat.TYPE_CHAT,
+        fromId = m.senderId,
+        fromName = m.senderName,
+        id = m.id,
+        thread = m.thread,
+        kind = m.kind,
+        text = m.text,
+        fileName = m.fileName,
+        fileSize = m.fileSize,
+        mime = m.mime,
+        at = m.createdAt,
+    )
+
+    /** Odošle jednu správu. Sieťová chyba = IOException (ostáva v poradí), inak výsledok podľa [Chat.SendResult]. */
+    private fun publish(c: Context, topic: String, aes: ByteArray, m: ChatMessage): Chat.SendResult {
+        val plain = Chat.pack(wireOf(m))
+        if (!Chat.fitsNtfy(plain)) return Chat.SendResult.REJECTED
         val token = Chat.encryptText(plain, aes)
-        if (Chat.looksLikePlaintextLeak(token)) return false
+        if (token.toByteArray(Charsets.UTF_8).size > Chat.MAX_TOKEN_BYTES) return Chat.SendResult.REJECTED
+        if (Chat.looksLikePlaintextLeak(token)) return Chat.SendResult.REJECTED
         val headers = mutableMapOf(
             "User-Agent" to userAgent(),
             "Cache" to "yes",
             "TTL" to "24h",
         )
-        if (m.kind in setOf(Chat.KIND_PHOTO, Chat.KIND_FILE) && m.localPath.isNotBlank()) {
-            val data = File(m.localPath).readBytes()
+        if (m.kind in setOf(Chat.KIND_PHOTO, Chat.KIND_FILE)) {
+            // príloha zmazaná z files/chat (alebo cesta chýba) sa už nikdy neodošle
+            val file = File(m.localPath)
+            if (m.localPath.isBlank() || !file.isFile) return Chat.SendResult.REJECTED
+            val data = file.readBytes()
             val reason = Chat.rejectReason(m.mime, m.fileName, data.size.toLong())
-            if (reason != null) return false
+            if (reason != null) return Chat.SendResult.REJECTED
             val enc = Chat.encryptBytes(data, aes)
-            if (enc.size > Chat.MAX_ATTACH + 64) return false
+            if (enc.size > Chat.MAX_ATTACH + 64) return Chat.SendResult.REJECTED
             headers["Filename"] = "att.bin"
             headers["Message"] = token
             headers["Content-Type"] = "application/octet-stream"
             val r = Http.sendBytes("POST", "$BASE/$topic", headers = headers, body = enc, connectMs = 15_000, readMs = 60_000)
-            return r.code in 200..299
+            return Chat.classifyHttp(r.code)
         }
         headers["Content-Type"] = "text/plain; charset=utf-8"
         val r = Http.send("POST", "$BASE/$topic", headers = headers, body = token, connectMs = 12_000, readMs = 20_000)
-        return r.code in 200..299
+        return Chat.classifyHttp(r.code)
     }
 
     fun sendReceipt(c: Context, of: ChatMessage) {
@@ -442,10 +589,16 @@ object ChatEngine {
     }
 
     fun onThreadVisible(c: Context, thread: String) {
+        // otvorené vlákno hneď (prichádzajúca správa už neupozorní), zápis „prečítané“ do databázy na pozadí (M12)
         ChatStore.setOpenThread(c, thread)
-        val unread = ChatStore.markThreadRead(c, thread)
-        unread.forEach { sendReceipt(c, it) }
         c.getSystemService(NotificationManager::class.java)?.cancel(NOTIFY_ID)
+        val app = c.applicationContext
+        scope.launch {
+            runCatching {
+                val unread = ChatStore.markThreadRead(app, thread)
+                unread.forEach { sendReceipt(app, it) }
+            }.onFailure { Log.w("Domov", "chat: prečítané", it) }
+        }
     }
 
     fun onThreadHidden(c: Context, thread: String) {
@@ -521,6 +674,7 @@ object ChatEngine {
         val open = PendingIntent.getActivity(
             c, 0,
             Intent(c, MainActivity::class.java)
+                .setData(MainActivity.openUri("chat", m.thread))
                 .putExtra(MainActivity.EXTRA_PAGE, "chat")
                 .putExtra(EXTRA_THREAD, m.thread)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),

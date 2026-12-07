@@ -37,7 +37,11 @@ object ChatStore {
 
     fun fileFor(c: Context, id: String, name: String): File {
         val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "subor" }
-        return File(dir(c), "${id}_$safe")
+        // id prichádza aj zo siete (od odosielateľa): bez ošetrenia by „../shared_prefs/…“ prepísalo súbory appky
+        val base = dir(c)
+        val f = File(base, "${Chat.safeFileId(id)}_$safe")
+        require(f.canonicalFile.parentFile == base.canonicalFile) { "neplatná cesta prílohy" }
+        return f
     }
 
     @Volatile private var helper: Helper? = null
@@ -192,6 +196,12 @@ object ChatStore {
         bump(c)
     }
 
+    /** Natrvalo neodoslateľná správa: [pending] ju už nevráti, takže nezablokuje ďalšie. */
+    fun markRejected(c: Context, id: String) {
+        db(c).execSQL("UPDATE messages SET status = ? WHERE id = ?", arrayOf(Chat.STATUS_REJECTED, id))
+        bump(c)
+    }
+
     fun setLocalPath(c: Context, id: String, path: String) {
         db(c).execSQL("UPDATE messages SET local_path = ? WHERE id = ?", arrayOf(path, id))
         bump(c)
@@ -223,6 +233,28 @@ object ChatStore {
 
     fun setCursor(c: Context, id: String) {
         if (id.isNotBlank()) prefs(c).edit().putString("cursor", id).apply()
+    }
+
+    /** Čas (unix s) poslednej udalosti z ntfy; záloha, keď server staré id už nepozná. */
+    fun cursorTime(c: Context): Long = prefs(c).getLong("cursor_time", 0L)
+
+    fun setCursorTime(c: Context, sec: Long) {
+        if (sec > cursorTime(c)) prefs(c).edit().putLong("cursor_time", sec).apply()
+    }
+
+    private val retryLock = Any()
+
+    /** Prílohy čakajúce na opakované stiahnutie (id správy → stav). */
+    fun attachRetries(c: Context): Map<String, AttachRetry> = synchronized(retryLock) {
+        val o = runCatching { org.json.JSONObject(prefs(c).getString("att_retry", "{}") ?: "{}") }.getOrNull() ?: return emptyMap()
+        o.keys().asSequence().mapNotNull { k -> AttachRetry.fromJson(o.optJSONObject(k))?.let { k to it } }.toMap()
+    }
+
+    fun setAttachRetry(c: Context, id: String, r: AttachRetry?) = synchronized(retryLock) {
+        val o = runCatching { org.json.JSONObject(prefs(c).getString("att_retry", "{}") ?: "{}") }.getOrNull() ?: org.json.JSONObject()
+        if (r == null) o.remove(id) else o.put(id, r.toJson())
+        prefs(c).edit().putString("att_retry", o.toString()).apply()
+        bump(c)
     }
 
     /** Len v pamäti: po zabití procesu alebo zamknutí telefónu nesmie ostať „otvorené“ (inak by neprišlo oznámenie). */

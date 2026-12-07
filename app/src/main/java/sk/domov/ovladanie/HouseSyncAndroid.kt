@@ -44,8 +44,13 @@ object HouseSyncEngine {
      */
     private const val QUIET_WINDOW_MS = 45L * 60 * 1000
 
-    @Volatile var applying: Boolean = false
-        private set
+    /**
+     * Práve zlučujeme prichádzajúce zmeny (vtedy sa zápisy do úložísk nemajú vracať do fronty na odoslanie).
+     * Len pre vlákno synchronizácie: do 1.68.2 to bol globálny príznak, takže miestna zmena urobená v tej chvíli
+     * z hlavného vlákna (pridanie do nákupu) sa nezaradila na odoslanie a druhý telefón ju videl až po snímke (do 6 h).
+     */
+    private val applyingHere = ThreadLocal<Boolean>()
+    val applying: Boolean get() = applyingHere.get() == true
 
     @Volatile var syncing: Boolean = false
         private set
@@ -160,7 +165,7 @@ object HouseSyncEngine {
         val plain = HouseSync.decryptText(token, aes) ?: return false
         val env = HouseSync.parseEnvelope(plain) ?: return false
         if (env.optString("f") == selfId) return false
-        return env.optString("t") == HouseSync.TYPE_ITEMS || env.optString("t") == HouseSync.TYPE_WANT
+        return env.optString("t") == HouseSync.TYPE_ITEMS || env.optString("t") == HouseSync.TYPE_WANT || env.optString("t") == HousePresence.TYPE
     }
 
     private suspend fun listenLoop(c: Context) {
@@ -266,7 +271,7 @@ object HouseSyncEngine {
     }
 
     private fun endQuiet(p: SharedPreferences) {
-        if (p.getLong("quiet_at", -1L) != -1L) p.edit().putLong("quiet_at", -1L).apply()
+        if (p.getLong("quiet_at", -1L) != -1L || p.contains("quiet_last")) p.edit().putLong("quiet_at", -1L).remove("quiet_last").apply()
     }
 
     internal fun syncNow(c: Context) {
@@ -298,6 +303,7 @@ object HouseSyncEngine {
             var lastId = cursor
             var want = false
             val incoming = ArrayList<JSONObject>()
+            val presIn = ArrayList<NetPresence>()
             for (line in get.body.lineSequence()) {
                 if (line.isBlank()) continue
                 val msg = try { JSONObject(line) } catch (_: Exception) { continue }
@@ -311,8 +317,11 @@ object HouseSyncEngine {
                 when (env.optString("t")) {
                     HouseSync.TYPE_WANT -> want = true
                     HouseSync.TYPE_ITEMS -> incoming += HouseSync.envelopeItems(env)
+                    HousePresence.TYPE -> HousePresence.parse(env, from, now)?.let { presIn += it }
                 }
             }
+            // 1.69.14: „doma / nie doma“ od ostatných telefónov; chyba tu nesmie zastaviť synchronizáciu zoznamov
+            if (presIn.isNotEmpty()) runCatching { applyPresence(c, presIn, now) }
 
             if (incoming.isNotEmpty()) {
                 try {
@@ -322,7 +331,9 @@ object HouseSyncEngine {
                     if (partsNext.toString() != parts.toString()) p.edit().putString("parts", partsNext.toString()).commit()
                     if (whole.isNotEmpty()) {
                         applyIncoming(c, whole, quiet)
-                        endQuiet(p)
+                        // úplný zoznam od druhého telefónu príde vo viacerých správach (a živý stream spustí sync už po
+                        // prvej): ticho sa neukončí po prvej dávke, ale až keď zoznam „dotiekol“ (pozri HouseSync.quietEnds)
+                        if (quiet) p.edit().putLong("quiet_last", now).apply()
                     }
                 } catch (e: Exception) {
                     android.util.Log.w("Domov", "sync apply", e)
@@ -330,6 +341,8 @@ object HouseSyncEngine {
                     return
                 }
             }
+
+            if (HouseSync.quietEnds(quiet, incoming.isNotEmpty(), p.getLong("quiet_last", 0L), now)) endQuiet(p)
 
             val lastSnap = p.getLong("snap_at", 0L)
             val lastWant = p.getLong("want_at", 0L)
@@ -368,6 +381,56 @@ object HouseSyncEngine {
 
     private fun userAgent(): String = "Domov/${BuildConfig.VERSION_NAME}"
 
+    // ------------------------------------------------------------------ 1.69.14: prítomnosť cez internet
+
+    private val presenceLock = Any()
+
+    /**
+     * Pošle ostatným telefónom „som doma / nie som doma“ (šifrovane, tá istá téma ako zoznamy). Pri zmene hneď, kým je
+     * doma, najviac raz za 30 min (HousePresence.shouldPublish). Beží na vlastnom vlákne; bez internetu sa skúsi pri
+     * ďalšej príležitosti. Staršie verzie appky túto správu ignorujú.
+     */
+    fun publishPresence(c: Context, home: Boolean) {
+        val app = c.applicationContext
+        if (!active(app)) return
+        Thread {
+            synchronized(presenceLock) {
+                runCatching {
+                    val p = prefs(app)
+                    val now = System.currentTimeMillis()
+                    val key = HouseholdStore.key(app)
+                    val last = if (p.getString("pres_key", "") == HouseSync.topic(key) && p.contains("pres_h")) p.getBoolean("pres_h", false) else null
+                    if (!HousePresence.shouldPublish(home, last, p.getLong("pres_at", 0L), now)) return@runCatching
+                    val self = HouseholdStore.phoneId(app)
+                    val ok = publish(app, HouseSync.topic(key), HouseSync.aesKey(key),
+                        listOf(HousePresence.envelope(self, HouseholdStore.name(app), home, now)), report = false)
+                    if (ok) p.edit().putBoolean("pres_h", home).putLong("pres_at", now).putString("pres_key", HouseSync.topic(key)).apply()
+                }.onFailure { android.util.Log.w("Domov", "presence publish", it) }
+            }
+        }.start()
+    }
+
+    /** Pred rozhodnutím pri odchode: stiahnuť najnovšie správy (aj „doma“ od ostatných), najviac [timeoutMs]. */
+    fun refreshBlocking(c: Context, timeoutMs: Long) {
+        val app = c.applicationContext
+        if (!active(app)) return
+        val t = Thread { runLocked(app) }
+        t.start()
+        runCatching { t.join(timeoutMs) }
+    }
+
+    private fun applyPresence(c: Context, list: List<NetPresence>, now: Long) {
+        val selfHome = runCatching { PresenceStore.status(c).state == PresenceState.HOME }.getOrDefault(false)
+        // 1.69.15: tento telefón je 12 h a viac mimo domu – správy sa prijímajú a ukladajú ďalej (automatika ich používa),
+        // ale do denníka sa o stave ostatných nič nepíše a nezobrazuje sa
+        val hidden = PresenceStore.othersHidden(c, now)
+        for (inc in list.sortedBy { it.sentAt }) {
+            val (got, prev) = HouseholdStore.receiveNet(c, inc) ?: continue
+            // doma to vidno aj z WiFi; mimo domu jeden zápis do denníka pri zmene (opakované „doma“ nič nepíše)
+            if (!selfHome && !hidden) HousePresence.changeText(prev, got, now)?.let { PresenceStore.log(c, it) }
+        }
+    }
+
     private fun poll(topic: String, since: String) = Http.send(
         "GET",
         "$BASE/$topic/json?poll=1&since=$since",
@@ -389,7 +452,7 @@ object HouseSyncEngine {
         else -> (t.message ?: t.javaClass.simpleName).trim().take(80)
     }
 
-    private fun publish(c: Context, topic: String, aes: ByteArray, plains: List<String>): Boolean {
+    private fun publish(c: Context, topic: String, aes: ByteArray, plains: List<String>, report: Boolean = true): Boolean {
         for (plain in plains) {
             val token = HouseSync.encryptText(plain, aes)
             val r = Http.send(
@@ -406,7 +469,7 @@ object HouseSyncEngine {
                 readMs = 20_000,
             )
             if (r.code !in 200..299) {
-                markError(c, describeHttp(r.code, r.body))
+                if (report) markError(c, describeHttp(r.code, r.body))
                 return false
             }
         }
@@ -432,7 +495,7 @@ object HouseSyncEngine {
         }
         if (evIn.isEmpty() && shIn.isEmpty() && recIn.isEmpty() && mealIn.isEmpty() && panIn.isEmpty()) return
         var shopChanges: List<ShopChange> = emptyList()
-        synchronized(lock) { applying = true }
+        applyingHere.set(true)
         try {
             // zlúčenie prebehne atomicky v úložisku (aktuálny stav + LWW v jednom zámku)
             if (evIn.isNotEmpty()) EventsStore.mergeIncoming(c, evIn)
@@ -441,7 +504,7 @@ object HouseSyncEngine {
             if (mealIn.isNotEmpty()) MealsStore.mergeIncomingMeals(c, mealIn)
             if (panIn.isNotEmpty()) MealsStore.mergeIncomingPantry(c, panIn)
         } finally {
-            synchronized(lock) { applying = false }
+            applyingHere.remove()
         }
         // upozornenie až po zlúčení a mimo zámku; chyba upozornenia nesmie pokaziť synchronizáciu
         if (!quiet && shopChanges.isNotEmpty()) runCatching { ShoppingNotify.onRemoteChanges(c, shopChanges) }

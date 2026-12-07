@@ -46,7 +46,8 @@ object BackupCrypto {
     const val MAX_SIZE = 20 * 1024 * 1024
     private val random = SecureRandom()
 
-    private fun derive(password: CharArray, salt: ByteArray, iterations: Int): Pair<ByteArray, ByteArray> {
+    /** Spoločné odvodenie kľúča (aj pre trezor Heslá, 1.69.11): 64 B z hesla → kľúč AES + kontrola. */
+    internal fun derive(password: CharArray, salt: ByteArray, iterations: Int): Pair<ByteArray, ByteArray> {
         val spec = PBEKeySpec(password, salt, iterations, 512)
         try {
             val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
@@ -138,8 +139,12 @@ object BackupSpec {
         "domov_ui" to { _ -> true },
         "domov_weather" to { k -> k == "settings" }, // od 1.12 (len nastavenie, nie stiahnuté údaje)
         "domov_moon" to { k -> k == "visible" }, // od 1.26 (zobrazenie pásu fázy mesiaca)
+        "domov_home" to { k -> k == "layout" }, // od 1.69.9 (čo je na karte Domov; počasie a mesiac ostávajú vo svojich súboroch)
         "domov_shopping" to { k -> k == "items" || k == "history" }, // od 1.30 (nákupný zoznam), od 1.43 aj história návrhov
         "domov_events" to { k -> k == "events" || k == "time" }, // od 1.31 (udalosti a čas upozornení)
+        // od 1.69.11: trezor Heslá ako nepriehľadný blob (šifrovaný hlavným heslom trezora, nikdy sa nerozbaľuje do JSON zálohy);
+        // staršie appky neznámy súbor pri obnove preskočia. Ide do zálohy vždy (aj bez „prihlasovacích údajov“) – bez hlavného hesla je nečitateľný.
+        "domov_vault" to { k -> k == "blob" },
         "domov_meals" to { k -> k == "recipes" || k == "plan" || k == "pantry" || k == "home" }, // od 1.60 (jedálniček)
     )
     val files: Set<String> get() = FILES.keys
@@ -283,6 +288,8 @@ data class BackupSummary(
     val created: Long,
     val chatMessages: Int = 0,
     val chatFiles: Int = 0,
+    /** Trezor Heslá v zálohe (od 1.69.11). */
+    val vault: Boolean = false,
 ) {
     fun lines(): List<String> = buildList {
         add("${devices} ${plural(devices, "zariadenie", "zariadenia", "zariadení")}, $groups ${plural(groups, "skupina", "skupiny", "skupín")}")
@@ -298,6 +305,7 @@ data class BackupSummary(
                 if (chatFiles > 0) ", $chatFiles ${plural(chatFiles, "príloha", "prílohy", "príloh")} (väčšie alebo prebytočné prílohy sa do zálohy nemusia zmestiť)"
                 else " (textová história; prílohy len ak sa zmestia do limitu zálohy 20 MB)",
         )
+        if (vault) add("Heslá: trezor v zálohe (zašifrovaný hlavným heslom trezora; po obnove ho treba odomknúť týmto heslom)")
         add(
             "Prihlasovacie údaje: " + listOfNotNull("Tuya cloud".takeIf { cloud }, "Honeywell".takeIf { evohome }).ifEmpty { listOf("nie sú v zálohe") }.joinToString(", "),
         )
@@ -361,6 +369,11 @@ object Backup {
         }
         (p.prefs["domov_presence"]?.get("config") as? String)?.let { if (runCatching { JSONObject(it) }.isFailure) bad("príchod a odchod") }
         (p.prefs["domov_scenes"]?.get("night") as? String)?.let { if (runCatching { JSONObject(it) }.isFailure) bad("scéna Noc") }
+        // trezor Heslá: musí to byť platný blob (zlý by pri obnove prepísal dobrý trezor); obsah sa nikdy nerozbaľuje
+        (p.prefs["domov_vault"]?.get("blob") as? String)?.let {
+            val ok = runCatching { VaultCrypto.idOf(java.util.Base64.getDecoder().decode(it)) }.getOrNull() != null
+            if (!ok) bad("heslá")
+        }
         p.cloud?.let { if (it.optString("id").isBlank() || it.optString("secret").isBlank()) bad("Tuya cloud") }
         p.evohome?.let { if (it.optString("email").isBlank() || it.optString("password").isBlank()) bad("Honeywell") }
     }
@@ -380,6 +393,7 @@ object Backup {
             presenceOn = cfg?.optBoolean("enabled", false) == true,
             nightSet = p.prefs["domov_scenes"]?.containsKey("night") == true,
             household = hh["key"] != null,
+            vault = (p.prefs["domov_vault"]?.get("blob") as? String)?.isNotEmpty() == true,
             members = members,
             fryerSettings = p.prefs["domov_fryer"]?.keys?.count { it.startsWith("set_") } ?: 0,
             cloud = p.cloud != null,
@@ -467,6 +481,8 @@ object Backup {
                 "domov_presence" -> mergePresence(c["config"] as? String, b["config"] as? String, idMap, added)?.let { m["config"] = it }
                 "domov_scenes" -> if (c["night"] == null) (b["night"] as? String)?.let { m["night"] = mapIds(it, idMap) }
                 "domov_household" -> for ((k, v) in b) if (k !in m) m[k] = v
+                // trezor Heslá sa nedá zlúčiť (šifrovaný blob): existujúci trezor v telefóne ostane, zo zálohy sa vezme, len keď v telefóne nie je
+                "domov_vault" -> if (m["blob"] == null) b["blob"]?.let { m["blob"] = it }
                 else -> for ((k, v) in b) {
                     val prefix = listOf("set_", "modes_", "recipes_").firstOrNull { k.startsWith(it) }
                     val key = if (prefix != null) prefix + (idMap[k.removePrefix(prefix)] ?: k.removePrefix(prefix)) else k

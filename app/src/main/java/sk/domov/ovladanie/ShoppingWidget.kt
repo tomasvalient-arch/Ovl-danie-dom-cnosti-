@@ -23,16 +23,21 @@ abstract class ShoppingWidgetProvider : AppWidgetProvider() {
     protected abstract val compact: Boolean
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) ShoppingWidget.render(context, appWidgetManager, id, compact)
+        val app = context.applicationContext
+        Bg.receiver(goAsync()) { for (id in appWidgetIds) ShoppingWidget.render(app, appWidgetManager, id, compact) }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ShoppingWidget.ACTION_TOGGLE -> {
                 val id = intent.getStringExtra(ShoppingWidget.EXTRA_ITEM) ?: return
-                ShoppingStore.toggle(context.applicationContext, id) // prekreslí widgety
+                val app = context.applicationContext
+                Bg.receiver(goAsync()) { ShoppingStore.toggle(app, id) } // prekreslí widgety
             }
-            ShoppingWidget.ACTION_CLEAR -> ShoppingStore.clearDone(context.applicationContext)
+            ShoppingWidget.ACTION_CLEAR -> {
+                val app = context.applicationContext
+                Bg.receiver(goAsync()) { ShoppingStore.clearDone(app) }
+            }
             else -> super.onReceive(context, intent)
         }
     }
@@ -55,6 +60,11 @@ object ShoppingWidget {
 
     /** Prekreslí všetky widgety Nákup (volá sa po každej zmene zoznamu). Chyba widgetu nesmie zhodiť appku. */
     fun redrawAll(context: Context) {
+        val app = context.applicationContext
+        Bg.widgets { redrawAllNow(app) }
+    }
+
+    private fun redrawAllNow(context: Context) {
         runCatching {
             val app = context.applicationContext
             val manager = AppWidgetManager.getInstance(app) ?: return
@@ -73,6 +83,7 @@ object ShoppingWidget {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         fun openPage(page: String, code: Int): PendingIntent {
             val i = Intent(context, MainActivity::class.java)
+                .setData(MainActivity.openUri("widget-shop", widgetId.toString(), page))
                 .putExtra(MainActivity.EXTRA_PAGE, page)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             return PendingIntent.getActivity(context, code, i, flags)

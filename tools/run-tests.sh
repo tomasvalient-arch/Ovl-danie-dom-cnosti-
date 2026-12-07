@@ -12,11 +12,13 @@ mkdir -p "$OUT" tools/libs
 javac -d "$OUT/mock" $S/tuya/TuyaDevice.java tools/MockTest.java && java -cp "$OUT/mock" MockTest
 # brána (Zigbee podzariadenia cez cid): tvary požiadaviek, filtrovanie cudzích hlásení, regresia bez cid
 javac -d "$OUT/gateway" $S/tuya/TuyaDevice.java tools/GatewayProtocolTest.java && java -cp "$OUT/gateway" sk.domov.ovladanie.tuya.GatewayProtocolTest
+# falošná Zigbee brána 3.3 / 3.4 / 3.5: cid, CONTROL_NEW, hlásenia iných podzariadení, sledovanie, spiaci senzor
+javac -d "$OUT/gwver" $S/tuya/TuyaDevice.java tools/FakeGateway.java tools/GatewayVersionsTest.java && java -cp "$OUT/gwver" sk.domov.ovladanie.tuya.GatewayVersionsTest
 javac -d "$OUT/disc" $S/tuya/TuyaDiscovery.java tools/DiscoveryTest.java && java -cp "$OUT/disc" DiscoveryTest
 kotlinc $S/Light.kt tools/LightTest.kt -include-runtime -d "$OUT/light.jar" 2>/dev/null && java -jar "$OUT/light.jar"
 kotlinc $S/Fryer.kt tools/FryerTest.kt -include-runtime -d "$OUT/fryer.jar" 2>/dev/null && java -jar "$OUT/fryer.jar"
 javac -d "$OUT/stubs" tools/stubs/android/content/*.java
-PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Scenes.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt"
+PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Scenes.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/WeatherAuto.kt $S/HomeCard.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt $S/Vault.kt $S/CloudState.kt $S/HousePresence.kt"
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/SchemaTest.kt -include-runtime -d "$OUT/schema.jar" 2>/dev/null
 java -cp "$OUT/schema.jar:$OUT/stubs:$JSON" SchemaTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/CloudTest.kt -include-runtime -d "$OUT/cloud.jar" 2>/dev/null
@@ -40,6 +42,21 @@ java -cp "$OUT/backup.jar:$OUT/stubs:$JSON" BackupTestKt
 # počasie
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/WeatherTest.kt -include-runtime -d "$OUT/weather.jar" 2>/dev/null
 java -cp "$OUT/weather.jar:$OUT/stubs:$JSON" WeatherTestKt
+# automatická poloha počasia (1.69.8): výber zdroja, prah 5 km, cache, odpovede IP služieb
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/WeatherAutoTest.kt -include-runtime -d "$OUT/weatherauto.jar" 2>/dev/null
+java -cp "$OUT/weatherauto.jar:$OUT/stubs:$JSON" WeatherAutoTestKt
+# karta Domov (1.69.9): viditeľnosť častí, predvolené zapnuté, JSON, súhrn
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/HomeCardTest.kt -include-runtime -d "$OUT/homecard.jar" 2>/dev/null
+java -cp "$OUT/homecard.jar:$OUT/stubs:$JSON" HomeCardTestKt
+# trezor Heslá (1.69.11): šifrovanie, zlé heslo, záznamy, generátor, časovač, zamykanie, záloha
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/VaultTest.kt -include-runtime -d "$OUT/vault.jar" 2>/dev/null
+java -cp "$OUT/vault.jar:$OUT/stubs:$JSON" VaultTestKt
+# stav z Tuya cloudu mimo WiFi (1.69.14): zlúčenie, novší miestny zápis, popis dlaždice
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/CloudStateTest.kt -include-runtime -d "$OUT/cloudstate.jar" 2>/dev/null
+java -cp "$OUT/cloudstate.jar:$OUT/stubs:$JSON" CloudStateTestKt
+# „doma / nie doma“ cez internet (1.69.14): správa, staršie verzie, zlúčenie s UDP, odchod, texty
+kotlinc -cp "$OUT/stubs:$JSON" $PURE $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/HouseSync.kt tools/HousePresenceTest.kt -include-runtime -d "$OUT/housepresence.jar" 2>/dev/null
+java -cp "$OUT/housepresence.jar:$OUT/stubs:$JSON" HousePresenceTestKt
 # jeden prepočet jasu (hodnota <-> %)
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/BrightTest.kt -include-runtime -d "$OUT/bright.jar" 2>/dev/null
 java -cp "$OUT/bright.jar:$OUT/stubs:$JSON" BrightTestKt
@@ -76,6 +93,9 @@ java -cp "$OUT/morningbrief.jar:$OUT/stubs:$JSON" MorningBriefTestKt
 # udalosti a narodeniny
 kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Household.kt $S/Calendar.kt tools/EventsTest.kt -include-runtime -d "$OUT/events.jar" 2>/dev/null
 java -cp "$OUT/events.jar:$JSON" EventsTestKt
+# opakovanie udalostí (1.69.5): denne/týždenne/mesačne/ročne/každých N, do dátumu, upozornenia, starý formát
+kotlinc -cp "$OUT/stubs:$JSON" $PURE $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/MorningBrief.kt $S/Calendar.kt tools/RecurrenceTest.kt -include-runtime -d "$OUT/recurrence.jar" 2>/dev/null
+java -cp "$OUT/recurrence.jar:$OUT/stubs:$JSON" RecurrenceTestKt
 # kalendár (mriežka, viditeľnosť, časované pripomienky)
 kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Household.kt $S/Calendar.kt tools/CalendarTest.kt -include-runtime -d "$OUT/calendar.jar" 2>/dev/null
 java -cp "$OUT/calendar.jar:$JSON" CalendarTestKt
@@ -85,11 +105,20 @@ java -cp "$OUT/housesync.jar:$JSON" HouseSyncTestKt
 # súkromný chat: AES-GCM, typ správy, video/limit, náhľad, potvrdenia, záloha príloh
 kotlinc -cp "$JSON" $S/HouseSync.kt $S/Chat.kt tools/ChatTest.kt -include-runtime -d "$OUT/chat.jar" 2>/dev/null
 java -cp "$OUT/chat.jar:$JSON" ChatTestKt
+# Zigbee cez bránu: smerovanie, senzory, trvalé spojenie (výber brán, hlásenia), cloud
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/ZigbeeTest.kt -include-runtime -d "$OUT/zigbee.jar" 2>/dev/null
+java -cp "$OUT/zigbee.jar:$OUT/stubs:$JSON" ZigbeeTestKt
+# Zigbee zariadenia: stmievač (jas, min/max), vypínač 1–3 s radarom prítomnosti, widget pre okruh, scény
+kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/ZigbeeDevicesTest.kt -include-runtime -d "$OUT/zigbeedev.jar" 2>/dev/null
+java -cp "$OUT/zigbeedev.jar:$OUT/stubs:$JSON" ZigbeeDevicesTestKt
 # jedálniček: zhoda surovín, ks/g, plán nákupu, zmeny plánu, Uvarené?, import receptu, návrh týždňa
 kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/HouseSync.kt $S/Meals.kt $S/MealShop.kt $S/RecipeImport.kt $S/MealPlanner.kt tools/MealsTest.kt -include-runtime -d "$OUT/meals.jar" 2>/dev/null
 java -cp "$OUT/meals.jar:$JSON" MealsTestKt
+# M1: uloženie otvorených editorov (rememberSaveable) cez JSON úložiska
+kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Household.kt $S/Calendar.kt $S/Shopping.kt $S/Meals.kt $S/MealShop.kt $S/RecipeImport.kt $S/MealPlanner.kt tools/SaveableTest.kt -include-runtime -d "$OUT/saveable.jar" 2>/dev/null
+java -cp "$OUT/saveable.jar:$JSON" SaveableTestKt
 kotlinc -cp "$JSON" $S/Shopping.kt $S/Meals.kt $S/MealShop.kt $S/RecipeImport.kt $S/MealPlanner.kt tools/MealAutoTest.kt -include-runtime -d "$OUT/mealauto.jar" 2>/dev/null
 java -cp "$OUT/mealauto.jar:$JSON" MealAutoTestKt
 # import receptu z vloženého textu (reálne tvary riadkov, 2. pád → 1. pád, nerozpoznané riadky)
-kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/HouseSync.kt $S/Meals.kt $S/RecipeImport.kt tools/RecipeImportTest.kt -include-runtime -d "$OUT/recipeimport.jar" 2>/dev/null
+kotlinc -cp "$JSON" $S/Events.kt $S/Meniny.kt $S/Shopping.kt $S/HouseSync.kt $S/Meals.kt $S/RecipeImport.kt $S/Http.kt tools/RecipeImportTest.kt -include-runtime -d "$OUT/recipeimport.jar" 2>/dev/null
 java -cp "$OUT/recipeimport.jar:$JSON" RecipeImportTestKt

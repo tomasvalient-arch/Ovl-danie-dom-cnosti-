@@ -6,10 +6,8 @@ import android.content.Context
 object ShoppingStore {
     const val PREFS = "domov_shopping"
     private const val KEY = "items"
-    /** História pridaných vecí (od 1.43) – návrhy pri písaní a rýchle tlačidlá. */
+    /** História pridaných vecí (od 1.43) – návrhy pri písaní. */
     private const val HISTORY = "history"
-    /** Zbalená sekcia „Často kupuješ“ (od 1.45; len nastavenie vzhľadu, nie je v zálohe). */
-    private const val CHIPS_COLLAPSED = "chips_collapsed"
     /** Naposledy otvorený pohľad Nákupu: m / b / s (od 1.52, nie je v zálohe). */
     private const val VIEW = "view"
     /** Kam pole pridáva, keď sú otvorené oba zoznamy: m / s. */
@@ -147,8 +145,8 @@ object ShoppingStore {
     }
 
     /**
-     * Odškrtne / vráti položku. Od 1.45 sa čas odškrtnutia zapíše do histórie ako nákup (z toho sa počíta, kedy treba
-     * kúpiť znova); vrátenie medzi nekúpené ten nákup zabudne.
+     * Odškrtne / vráti položku. Od 1.45 sa čas odškrtnutia zapíše do histórie ako nákup (údaj ostáva v zálohe
+     * a je čitateľný pre staršie verzie); vrátenie medzi nekúpené ten nákup zabudne.
      */
     @Synchronized
     fun toggle(c: Context, id: String): List<ShopItem> {
@@ -160,16 +158,15 @@ object ShoppingStore {
             if (!before.done) {
                 updateHistory(c) { ShoppingHistory.bought(it, historyNameOf(c, before), now) }
                 // od 1.60: odškrtnutá položka ide do zásob (množstvo z názvu, bez pýtania)
-                runCatching { MealsStore.addPurchased(c, before.name) }
-            } else if (before.doneAt > 0) updateHistory(c) { ShoppingHistory.unbought(it, historyNameOf(c, before), before.doneAt) }
+                runCatching { MealsStore.addPurchased(c, before.name, before.id) }
+            } else {
+                if (before.doneAt > 0) updateHistory(c) { ShoppingHistory.unbought(it, historyNameOf(c, before), before.doneAt) }
+                // vrátenie medzi nekúpené vráti aj zásoby (inak „ťuk, späť, ťuk“ pripočíta nákup dvakrát)
+                runCatching { MealsStore.undoPurchased(c, before.id) }
+            }
         }
         return next
     }
-
-    /** Je sekcia „Často kupuješ“ zbalená (pamätá sa, platí pre obrazovku Nákup aj rýchle pridanie)? */
-    fun chipsCollapsed(c: Context): Boolean = prefs(c).getBoolean(CHIPS_COLLAPSED, false)
-
-    fun setChipsCollapsed(c: Context, collapsed: Boolean) = prefs(c).edit().putBoolean(CHIPS_COLLAPSED, collapsed).apply()
 
     fun clearDone(c: Context, kind: ShopListKind? = null): List<ShopItem> =
         update(c) { ShoppingList.tombstoneDone(it, System.currentTimeMillis(), HouseholdStore.phoneId(c), kind) }

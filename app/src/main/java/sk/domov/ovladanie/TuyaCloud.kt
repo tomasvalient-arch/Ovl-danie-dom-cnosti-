@@ -471,7 +471,7 @@ object CloudParse {
             val p = arr.optJSONObject(i) ?: return@mapNotNull null
             val dp = p.optInt("dp_id", -1).takeIf { it >= 0 } ?: return@mapNotNull null
             val v = p.opt("value")
-            ShadowProp(dp, p.optString("code"), p.optString("type"), if (v == JSONObject.NULL) null else v)
+            ShadowProp(dp, p.optString("code"), p.optString("type"), if (v == JSONObject.NULL) null else v, p.optLong("time", 0L).let { t -> if (t in 1 until 100_000_000_000L) t * 1000 else t.coerceAtLeast(0L) })
         }
     }
 

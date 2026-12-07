@@ -106,6 +106,26 @@ fun powerDpOf(device: Device, values: Map<String, Any>): String? {
     return values.entries.firstOrNull { it.value is Boolean && it.key !in sectionSwitches }?.key
 }
 
+private val WIDGET_SWITCH = Regex("^switch_(led_)?(\\d+)$")
+
+/**
+ * Samostatne ovládané okruhy zariadenia pre widget (viacnásobný vypínač switch_1…3, svetlo so switch_led_1…):
+ * (DP, názov). Prázdne, ak má zariadenie najviac jeden okruh – widget potom prepína hlavný vypínač.
+ */
+fun widgetChannels(device: Device, values: Map<String, Any>): List<Pair<String, String>> {
+    if (Sensors.isSensor(device) || Gateways.isGateway(device)) return emptyList()
+    val fromSchema = device.schema.entries
+        .mapNotNull { (dp, s) -> WIDGET_SWITCH.matchEntire(s.code.lowercase())?.let { Triple(dp, it.groupValues[2].toInt(), it.groupValues[1].isNotEmpty()) } }
+        .filter { device.schema[it.first]?.type == DpType.BOOLEAN }
+        .sortedBy { it.second }
+        .map { (dp, n, led) -> dp to (device.labels[dp]?.takeIf { it.isNotBlank() } ?: if (led) "Svetlo $n" else "Okruh $n") }
+    if (fromSchema.size >= 2) return fromSchema
+    if (device.schema.isNotEmpty()) return emptyList()
+    val t = Templates.detect(values, device.schema, device.category) as? SocketTemplate ?: return emptyList()
+    if (t.switches.size < 2) return emptyList()
+    return t.switches.mapIndexed { i, dp -> dp to (device.labels[dp]?.takeIf { it.isNotBlank() } ?: "Okruh ${i + 1}") }
+}
+
 /** "20=Svetlo, 22=Jas" -> {20: Svetlo, 22: Jas} */
 fun parseLabels(text: String): Map<String, String> =
     text.split(",").mapNotNull { part ->

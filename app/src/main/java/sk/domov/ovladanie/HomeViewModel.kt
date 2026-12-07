@@ -178,7 +178,33 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         cachePrefs.registerOnSharedPreferenceChangeListener(cacheListener)
     }
 
+    /** Appka je na popredí (MainActivity onResume / onPause): len vtedy drží trvalé spojenie s bránami. */
+    private val _foreground = MutableStateFlow(false)
+    fun setForeground(on: Boolean) {
+        _foreground.value = on
+    }
+
+    init {
+        // trvalé spojenie s Zigbee bránou: len na popredí, na WiFi a mimo ukážky; inak sa o chvíľu zavrie
+        viewModelScope.launch {
+            kotlinx.coroutines.flow.combine(_foreground, _wifi, _demo, _devices) { fg, net, demo, list ->
+                if (fg && net != null && !demo) net to list else null
+            }.collect { target ->
+                runCatching {
+                    if (target != null) GatewayHub.foreground(app, target.first, target.second) else GatewayHub.background()
+                }
+            }
+        }
+    }
+
+    /** Trvalé spojenie s bránami (pri bráne sa dá vypnúť). */
+    fun setGatewayLink(on: Boolean) {
+        GatewayHub.setEnabled(app, on)
+        if (on && _foreground.value) _wifi.value?.let { n -> if (!_demo.value) GatewayHub.foreground(app, n, _devices.value) }
+    }
+
     override fun onCleared() {
+        GatewayHub.background()
         cachePrefs.unregisterOnSharedPreferenceChangeListener(cacheListener)
         if (wifiCallbackRegistered) runCatching { cm?.unregisterNetworkCallback(wifiCallback) }
         weather.close()
@@ -213,6 +239,51 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun refreshAll() {
         _devices.value.forEach { refresh(it) }
+        // 1.69.14: mimo domácej WiFi (a s nastaveným cloudom) aspoň prečítať stav z cloudu
+        if (_wifi.value == null) refreshFromCloud()
+    }
+
+    private var cloudReadAt = 0L
+    private var cloudReading = false
+
+    /**
+     * Mimo domácej WiFi obnoví dlaždice z Tuya cloudu – len čítanie (shadow), žiadny príkaz zariadeniam. Výsledok sa
+     * uloží ako posledný známy stav so zdrojom „z cloudu“ (dlaždica: „Z cloudu: zapnuté · 7:12“). Novší miestny zápis
+     * neprepíše (CloudState.merge). Bez cloudu alebo pri chybe ostane posledný známy stav s popisom „Naposledy“.
+     */
+    fun refreshFromCloud(force: Boolean = false) {
+        if (_demo.value) return
+        val cfg = _cloud.value?.takeIf { it.isComplete }
+        if (!CloudState.shouldRefresh(_wifi.value != null, cfg != null, cloudReading, cloudReadAt, System.currentTimeMillis(), force)) return
+        val list = _devices.value.filter { it.devId.isNotBlank() }
+        if (cfg == null || list.isEmpty()) return
+        cloudReading = true
+        cloudReadAt = System.currentTimeMillis()
+        viewModelScope.launch(safe) {
+            try {
+                // po otvorení appky ohlási Android domácu WiFi o chvíľu – vtedy sa číta lokálne, cloud netreba
+                if (!force) delay(2_500)
+                val client = TuyaCloudClient(cfg)
+                var saved = 0
+                for (d in list) {
+                    if (_wifi.value != null || _demo.value) break
+                    val started = System.currentTimeMillis()
+                    val props = withContext(Dispatchers.IO) { runCatching { client.shadow(d.devId) }.getOrNull() } ?: continue
+                    if (_wifi.value != null) break
+                    if (dragGuard.active(d.id)) continue
+                    val meta = StateCache.meta(app, d.id)
+                    val merged = CloudState.merge(StateCache.load(app, d.id), meta?.time ?: 0L, StateCache.observed(meta), props, started) ?: continue
+                    _known.value = _known.value + (d.id to merged)
+                    ownCacheWrite = true
+                    try { StateCache.save(app, d.id, merged, StateCache.SRC_CLOUD) } finally { ownCacheWrite = false }
+                    setState(d.id, DeviceState.Online(merged))
+                    saved++
+                }
+                if (saved > 0) DomovWidgetProvider.redrawAll(app)
+            } finally {
+                cloudReading = false
+            }
+        }
     }
 
     // ------------------------------------------------------------ skupiny a scény

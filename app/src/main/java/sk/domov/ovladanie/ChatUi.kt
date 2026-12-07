@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -41,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -51,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -114,7 +117,7 @@ internal fun ChatTab(initialThread: String? = null, onConsumedInitial: () -> Uni
     // Písať sa dá hneď, ako je telefón v domácnosti (kľúč sa zdieľal alebo prevzal). Druhý telefón nemusí byť
     // na domácej WiFi: zoznam členov sa plní správami „som doma“ po WiFi, ale chat ide cez internet.
     val ready = remember(tick) { Chat.isReady(others.size, ChatEngine.active(context)) }
-    var thread by remember { mutableStateOf<String?>(null) }
+    var thread by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(initialThread) {
         if (initialThread != null) {
             thread = initialThread
@@ -142,8 +145,9 @@ internal fun ChatTab(initialThread: String? = null, onConsumedInitial: () -> Uni
             ChatEngine.displayName(context, id)
         }
         // kým druhý telefón nepoznáme zo správ „som doma“, mená berieme z prijatých správ chatu
-        val heard = remember(tick) {
-            if (others.isEmpty()) Chat.peerNames(ChatStore.list(context, Chat.THREAD_SHARED)) else emptyList()
+        var heard by remember { mutableStateOf(emptyList<String>()) }
+        LaunchedEffect(tick, others.isEmpty()) {
+            heard = if (others.isEmpty()) withContext(Dispatchers.IO) { Chat.peerNames(ChatStore.list(context, Chat.THREAD_SHARED)) } else emptyList()
         }
         val subtitleNames = if (Chat.isShared(current)) {
             val peers = if (others.isNotEmpty()) others.map { it.name.ifBlank { it.id } } else heard
@@ -187,6 +191,12 @@ private fun ChatListScreen(others: List<Member>, onOpen: (String) -> Unit) {
     val context = LocalContext.current
     val tick = rememberChatTick()
     val self = HouseholdStore.phoneId(context)
+    // posledná správa a počet neprečítaných pre každé vlákno: dotazy do databázy chatu na pozadí (M12), nie pri každom prekreslení
+    var summary by remember { mutableStateOf(emptyMap<String, Pair<ChatMessage?, Int>>()) }
+    LaunchedEffect(tick, others) {
+        val threads = listOf(Chat.THREAD_SHARED) + others.map { Chat.dmThread(self, it.id) }
+        summary = withContext(Dispatchers.IO) { threads.associateWith { ChatStore.last(context, it) to ChatStore.unread(context, it) } }
+    }
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
@@ -205,9 +215,9 @@ private fun ChatListScreen(others: List<Member>, onOpen: (String) -> Unit) {
             item {
                 ChatListRow(
                     title = "Spoločný",
-                    preview = ChatStore.last(context, Chat.THREAD_SHARED)?.let { previewLine(context, it) } ?: "Spoločná miestnosť",
-                    whenText = ChatStore.last(context, Chat.THREAD_SHARED)?.let { timeLabel(it.createdAt) } ?: "",
-                    unread = ChatStore.unread(context, Chat.THREAD_SHARED).also { tick },
+                    preview = summary[Chat.THREAD_SHARED]?.first?.let { previewLine(context, it) } ?: "Spoločná miestnosť",
+                    whenText = summary[Chat.THREAD_SHARED]?.first?.let { timeLabel(it.createdAt) } ?: "",
+                    unread = summary[Chat.THREAD_SHARED]?.second ?: 0,
                     leading = { Icon(Sym.groups, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(26.dp)) },
                     onClick = { onOpen(Chat.THREAD_SHARED) },
                 )
@@ -216,9 +226,9 @@ private fun ChatListScreen(others: List<Member>, onOpen: (String) -> Unit) {
                 val th = Chat.dmThread(self, m.id)
                 ChatListRow(
                     title = m.name.ifBlank { "Telefón" },
-                    preview = ChatStore.last(context, th)?.let { previewLine(context, it) } ?: "Súkromný rozhovor",
-                    whenText = ChatStore.last(context, th)?.let { timeLabel(it.createdAt) } ?: "",
-                    unread = ChatStore.unread(context, th),
+                    preview = summary[th]?.first?.let { previewLine(context, it) } ?: "Súkromný rozhovor",
+                    whenText = summary[th]?.first?.let { timeLabel(it.createdAt) } ?: "",
+                    unread = summary[th]?.second ?: 0,
                     leading = {
                         Text((m.name.ifBlank { "?" }).first().uppercase(), fontWeight = FontWeight.Bold, color = Color(0xFF8BB4E0))
                     },
@@ -281,13 +291,17 @@ private fun ChatThreadScreen(thread: String, title: String, subtitle: String, sh
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tick = rememberChatTick()
-    val messages = remember(tick, thread) { ChatStore.list(context, thread) }
+    // načítanie vlákna z databázy na pozadí (M12); pri ďalšej zmene ostáva predošlý zoznam, kým sa nenačíta nový
+    var messages by remember(thread) { mutableStateOf(emptyList<ChatMessage>()) }
+    LaunchedEffect(tick, thread) {
+        messages = withContext(Dispatchers.IO) { ChatStore.list(context, thread) }
+    }
     val others = remember(tick) { ChatEngine.otherMembers(context).map { it.id } }
-    var draft by remember { mutableStateOf("") }
+    var draft by rememberSaveable { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
-    var showAttach by remember { mutableStateOf(false) }
-    var showEmoji by remember { mutableStateOf(false) }
+    var showAttach by rememberSaveable { mutableStateOf(false) }
+    var showEmoji by rememberSaveable { mutableStateOf(false) }
     var viewPhoto by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -368,6 +382,7 @@ private fun ChatThreadScreen(thread: String, title: String, subtitle: String, sh
             }
         }
         val rows = remember(messages) { withSeparators(messages) }
+        val retries = remember(tick) { ChatStore.attachRetries(context) }
         // Po novej správe aj po otvorení klávesnice skoč na posledný riadok (riadky obsahujú aj oddeľovače dní).
         val imeOpen = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
         LaunchedEffect(rows.size, imeOpen) {
@@ -387,6 +402,8 @@ private fun ChatThreadScreen(thread: String, title: String, subtitle: String, sh
                         tick = Chat.tick(row.msg.mine, row.msg.status, row.msg.readers, others),
                         onPhoto = { viewPhoto = row.msg },
                         onFile = { ChatEngine.openFile(context, row.msg) },
+                        retry = retries[row.msg.id],
+                        onRetry = { ChatEngine.retryAttachment(context, row.msg.id) },
                     )
                 }
             }
@@ -407,6 +424,12 @@ private fun ChatThreadScreen(thread: String, title: String, subtitle: String, sh
             sending = sending,
             onSend = {
                 val t = draft
+                // príliš dlhý text: rozpísané ostane v poli, len sa ukáže hláška
+                val tooLong = ChatEngine.checkText(context, thread, t)
+                if (tooLong != null) {
+                    hint = tooLong
+                    return@ComposerBar
+                }
                 draft = ""
                 showEmoji = false
                 sending = true
@@ -497,7 +520,14 @@ private fun DateSep(label: String) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, tick: Chat.Tick, onPhoto: () -> Unit, onFile: () -> Unit) {
+private fun MessageBubble(
+    m: ChatMessage,
+    tick: Chat.Tick,
+    onPhoto: () -> Unit,
+    onFile: () -> Unit,
+    retry: AttachRetry? = null,
+    onRetry: () -> Unit = {},
+) {
     val scheme = MaterialTheme.colorScheme
     val mine = m.mine
     val bg = if (mine) Color(0xFF3A2A18) else scheme.surfaceContainerHighest
@@ -525,6 +555,7 @@ private fun MessageBubble(m: ChatMessage, tick: Chat.Tick, onPhoto: () -> Unit, 
             when (m.kind) {
                 Chat.KIND_PHOTO -> {
                     val bmp = remember(m.localPath) { loadThumb(m.localPath) }
+                    val state = AttachRetries.bubble(retry, fileMissing = bmp == null && !fileExists(m.localPath), mine = m.mine, photo = true)
                     if (bmp != null) {
                         Image(
                             bmp.asImageBitmap(),
@@ -533,12 +564,20 @@ private fun MessageBubble(m: ChatMessage, tick: Chat.Tick, onPhoto: () -> Unit, 
                             contentScale = ContentScale.Crop,
                         )
                     } else {
-                        Box(Modifier.fillMaxWidth().height(80.dp), contentAlignment = Alignment.Center) {
-                            Text("Fotka sa sťahuje…", color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        Column(Modifier.fillMaxWidth().heightIn(min = 80.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                state.label ?: "Fotku sa nedá zobraziť",
+                                color = scheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (state.button) {
+                                TextButton(onClick = onRetry) { Text("Stiahnuť znova") }
+                            }
                         }
                     }
                 }
                 Chat.KIND_FILE -> {
+                    val state = AttachRetries.bubble(retry, fileMissing = !fileExists(m.localPath), mine = m.mine, photo = false)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF2A1700)),
@@ -551,7 +590,13 @@ private fun MessageBubble(m: ChatMessage, tick: Chat.Tick, onPhoto: () -> Unit, 
                         Column {
                             Text(m.fileName.ifBlank { "Súbor" }, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(sizeLabel(m.fileSize), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                            state.label?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                            }
                         }
+                    }
+                    if (state.button) {
+                        TextButton(onClick = onRetry) { Text("Stiahnuť znova") }
                     }
                 }
                 else -> {
@@ -563,6 +608,10 @@ private fun MessageBubble(m: ChatMessage, tick: Chat.Tick, onPhoto: () -> Unit, 
                 if (tick != Chat.Tick.NONE) {
                     Spacer(Modifier.width(4.dp))
                     TickMarks(tick)
+                }
+                if (m.mine && m.status == Chat.STATUS_REJECTED) {
+                    Spacer(Modifier.width(4.dp))
+                    Text("Neodoslané", fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = scheme.error)
                 }
             }
         }
@@ -704,3 +753,6 @@ private fun sizeLabel(size: Long): String = when {
     size < 1024 * 1024 -> "${(size + 512) / 1024} kB"
     else -> String.format(Locale("sk"), "%.1f MB", size / (1024.0 * 1024.0))
 }
+
+/** Príloha je v telefóne (cesta aj súbor) – len stat súboru, žiadne čítanie. */
+private fun fileExists(path: String): Boolean = path.isNotBlank() && File(path).isFile

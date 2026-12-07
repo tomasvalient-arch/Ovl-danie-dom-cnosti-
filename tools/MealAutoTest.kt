@@ -97,6 +97,18 @@ fun main() {
     val revived = Meals.addPurchased(listOf(pan("Maslo", 250.0, "g").copy(deleted = true)), "Maslo 500 g", 3L, "me")
     check("zmazaná zásoba sa po nákupe obnoví od nuly", !revived.single().deleted && eq(revived.single().amount, 500.0))
 
+    // D4 (1.68.3): zrušenie odškrtnutia vráti zásoby
+    val stockMilk = listOf(pan("Mlieko", 1.0, "l").copy(updatedAt = 5L))
+    val afterBuy = Meals.addPurchased(stockMilk, "Mlieko 2 l", 10L, "me")
+    val undone = Meals.undoPurchased(afterBuy, afterBuy.single().id, stockMilk.single(), 10L, 11L, "me")
+    check("späť: zásoba sa vráti na 1 l", eq(undone.single().amount, 1.0) && undone.single().unit == "l" && !undone.single().deleted && undone.single().updatedAt == 11L)
+    val again = Meals.addPurchased(undone, "Mlieko 2 l", 12L, "me")
+    check("ťuk, späť, ťuk = len raz +2 l", eq(again.single().amount, 3.0))
+    val newOnly = Meals.addPurchased(emptyList(), "Droždie", 10L, "me")
+    check("späť: vec, ktorá vznikla nákupom, sa zmaže", Meals.undoPurchased(newOnly, newOnly.single().id, null, 10L, 11L, "me").single().deleted)
+    val changedSince = afterBuy.map { it.copy(amount = 0.5, updatedAt = 20L) }
+    check("späť: zmenenú zásobu nechá tak", Meals.undoPurchased(changedSince, changedSince.single().id, stockMilk.single(), 10L, 21L, "me") == changedSince)
+
     // ── zoznam: dosť / zvýšiť ────────────────────────────────────────────────
     val milkRecipe = rec("r-m", "Kaša", 2, Meals.Ingredient("Mlieko", 1500.0, "ml"))
     val milkMeal = mealOf("2026-11-25", Meals.Slot.DINNER, "r-m", "Kaša")

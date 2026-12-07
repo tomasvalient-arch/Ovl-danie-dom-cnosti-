@@ -50,7 +50,10 @@ class MainActivity : ComponentActivity() {
     private fun pageFrom(intent: Intent?): String? {
         val page = intent?.getStringExtra(EXTRA_PAGE) ?: return null
         if (page in setOf("shopping", "shopping-mine", "shopping-shared", "events", "events-add", "chat", "meals")) {
-            val thread = intent.getStringExtra(ChatEngine.EXTRA_THREAD)?.takeIf { it.isNotBlank() }
+            // thread len spoločný alebo moja DM (MainActivity je exportovaná – extra môže poslať aj iná appka)
+            val self = HouseholdStore.phoneId(this)
+            val thread = intent.getStringExtra(ChatEngine.EXTRA_THREAD)
+                ?.takeIf { it.isNotBlank() && Chat.isForMe(it, self, self) }
             return if (page == "chat" && thread != null) "chat:$thread" else page
         }
         return null
@@ -58,13 +61,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         ShoppingNotify.appForeground = false
+        vm.setForeground(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        // trezor Heslá sa pri odchode appky do pozadia vždy zamkne (kľúč a záznamy sa vymažú z pamäte)
+        VaultRuntime.lock()
+        super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
         // človek je v appke: ak má otvorený spoločný nákup, zmeny od druhého telefónu už vidí (notifikácia sa zruší)
         ShoppingNotify.appForeground = true
+        vm.setForeground(true)
         if (ShoppingNotify.screenOpen) runCatching { ShoppingNotify.markSeen(this) }
         // Automatika musí bežať vždy, keď je zapnutá: po aktualizácii appky ju niektoré telefóny (napr. Xiaomi bez
         // „Automatického spúšťania“) nespustia, kým sa appka neotvorí. Na popredí to Android dovolí vždy.
@@ -88,5 +99,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_RESTORED = "restored"
         const val EXTRA_PAGE = "page"
+
+        /**
+         * Jedinečné `data` pre PendingIntent na MainActivity. Android porovnáva PendingIntenty podľa requestCode a intentu
+         * bez extras, takže notifikácie a widgety s rovnakým kódom si inak prepisovali cieľ (narodeniny otvorili chat…).
+         */
+        fun openUri(vararg parts: String): android.net.Uri =
+            android.net.Uri.Builder().scheme("domov").authority("open").apply { parts.forEach { appendPath(it) } }.build()
     }
 }
