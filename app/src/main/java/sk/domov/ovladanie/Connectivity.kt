@@ -48,6 +48,13 @@ object Connectivity {
      * Má zlyhanie spustiť hľadanie zariadenia v sieti (nová IP)? Áno pri všetkom, čo môže znamenať zlú adresu: nedostupné,
      * odmietnuté, zavreté a aj „nerozumieme si“ (na starej IP môže odpovedať iné zariadenie). Nie pri kóde chyby zariadenia.
      */
+    /**
+     * Má sa pre zlyhanie skúsiť samoopravy (iný local key, iná verzia protokolu)? Áno pri „nerozumieme si“ a pri „zavrelo spojenie“:
+     * zariadenie s inou verziou protokolu alebo iným kľúčom, než má appka, často spojenie bez odpovede rovno zatvorí (najmä 3.4 / 3.5).
+     * Pri nedostupnom zariadení alebo odmietnutom spojení to nepomôže, tam rieši problém nová IP a opakovanie.
+     */
+    fun shouldHeal(kind: ConnFailure?): Boolean = kind == ConnFailure.MISMATCH || kind == ConnFailure.CLOSED
+
     fun shouldRescan(t: Throwable?): Boolean = t != null && when (classify(t)) {
         ConnFailure.NO_IP, ConnFailure.UNREACHABLE, ConnFailure.REFUSED, ConnFailure.CLOSED, ConnFailure.MISMATCH -> true
         ConnFailure.DEVICE, ConnFailure.OTHER -> false
@@ -94,6 +101,12 @@ object Heal {
         if (newKey != null) others.forEach { out += d.copy(localKey = newKey, version = it) }
         return out
     }
+
+    /** Krátky popis skúšaného nastavenia do denníka (bez kľúča): „verzia 3.4“, „nový kľúč z cloudu“, „nový kľúč z cloudu + verzia 3.5“. */
+    fun describe(old: Device, trial: Device): String = buildList {
+        if (trial.localKey != old.localKey) add("nový kľúč z cloudu")
+        if (trial.version != old.version) add("verzia ${trial.version}")
+    }.joinToString(" + ").ifEmpty { "bez zmeny" }
 
     /** Prvé nastavenie, s ktorým [works] (skutočné čítanie stavu zo zariadenia) uspeje, alebo null. */
     fun firstWorking(d: Device, cloudKey: String?, works: (Device) -> Boolean): Healed? {

@@ -775,9 +775,28 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            // IP je už opravená (ak sa našla nová); zariadenia, ktoré napriek tomu odpovedajú „nerozumiem“, ešte vyskúšame s inou verziou / kľúčom
-            delay(1_500)
-            runCatching { healMismatched(network) }
+        }
+    }
+
+    /** Beží samoopravy len raz naraz (spúšťa ich každé zlyhanie čítania, ďalšie sa pripoja k bežiacim). */
+    private val healing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Po zlyhaní „nerozumieme si“ / „zavrelo spojenie“ spustí samoopravy (iný kľúč / verzia). Najprv počká, kým skončí prípadné hľadanie
+     * novej IP (aby sa skúšalo na správnej adrese), a potom skúsi zariadenia, na ktoré je rad (každé najviac raz za 10 minút).
+     */
+    private fun healSoon() {
+        val network = _wifi.value ?: return
+        if (!healing.compareAndSet(false, true)) return
+        viewModelScope.launch(safe) {
+            try {
+                delay(1_000)
+                scanMutex.withLock { } // počká na dokončenie hľadania v sieti
+                delay(500)
+                runCatching { healMismatched(network) }
+            } finally {
+                healing.set(false)
+            }
         }
     }
 
@@ -799,7 +818,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         val ids = _devices.value
             .filter { d ->
                 !d.isSub && !Gateways.isGateway(d) &&
-                    (_states.value[d.id] as? DeviceState.Error)?.kind == ConnFailure.MISMATCH &&
+                    Connectivity.shouldHeal((_states.value[d.id] as? DeviceState.Error)?.kind) &&
                     Heal.due(lastHeal[d.id], now)
             }
             .map { it.id }
@@ -814,20 +833,33 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             if (_wifi.value == null || _demo.value) return
             // aktuálne nastavenia; medzitým sa zariadenie mohlo pripojiť (napr. po oprave IP) alebo zmeniť
             val d = _devices.value.firstOrNull { it.id == id } ?: continue
-            if ((_states.value[id] as? DeviceState.Error)?.kind != ConnFailure.MISMATCH) continue
+            if (!Connectivity.shouldHeal((_states.value[id] as? DeviceState.Error)?.kind)) continue
             lastHeal[id] = System.currentTimeMillis()
             val cloudKey = cloudKeys[d.devId]
             val healed = withContext(Dispatchers.IO) {
-                Heal.firstWorking(d, cloudKey) { trial -> DeviceClient.tryRead(network, trial) }
-            } ?: continue
-            addOrUpdate(healed.device)
+                Heal.firstWorking(d, cloudKey) { trial ->
+                    val ok = DeviceClient.tryRead(network, trial)
+                    // do denníka zariadenia (bez kľúča): čo sa skúšalo a či to pomohlo
+                    CommandLog.add(d.devId, "samoopravy: " + Heal.describe(d, trial) + if (ok) " – funguje" else " – nepomohlo")
+                    ok
+                }
+            }
+            if (healed == null) {
+                CommandLog.add(d.devId, "samoopravy: iná verzia ani kľúč nepomohli (skús zavrieť Tuya appku alebo ručne zmeniť verziu v nastaveniach zariadenia)")
+                continue
+            }
+            // medzitým sa mohla zmeniť IP adresa (hľadanie v sieti): prepíšu sa len kľúč a verzia, nie celé zariadenie
+            val cur = _devices.value.firstOrNull { it.id == id } ?: continue
+            addOrUpdate(cur.copy(localKey = healed.device.localKey, version = healed.device.version))
             _message.value = healed.text(d.name)
         }
     }
 
     /** Zapíše výsledok do stavu appky, do cache pre widgety a prekreslí widgety. */
     private fun apply(device: Device, rawResult: Result<Map<String, Any>>) {
-        if (Connectivity.shouldRescan(rawResult.exceptionOrNull())) autoFixIp()
+        val failure = rawResult.exceptionOrNull()
+        if (Connectivity.shouldRescan(failure)) autoFixIp()
+        if (failure != null && Connectivity.shouldHeal(Connectivity.classify(failure))) healSoon()
         // skryté DP (51 mix_rgbcw), ktoré zariadenie tentoraz neposlalo, ostanú z predchádzajúceho stavu
         val previous = (_states.value[device.id] as? DeviceState.Online)?.values
         val result = rawResult.map { fresh ->

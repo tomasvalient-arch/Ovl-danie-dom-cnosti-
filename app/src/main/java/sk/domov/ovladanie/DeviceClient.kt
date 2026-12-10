@@ -91,7 +91,17 @@ object DeviceClient {
         val hidden = if (d.isSub) emptyList<Int>() else LightChannels.hiddenDps(d).mapNotNull { it.toIntOrNull() }
         if (hidden.isNotEmpty() && (hiddenMisses[d.devId] ?: 0) < 3) {
             // skryté DP (napr. 51 mix_rgbcw) zariadenie v bežnom stave neposiela – vyžiadame ich v tom istom spojení
-            val texts = client(network, d).queryWithExtra(arrayOf(hidden.toIntArray()), 900, true)
+            val texts = try {
+                client(network, d).queryWithExtra(arrayOf(hidden.toIntArray()), 900, true)
+            } catch (e: IOException) {
+                // niektoré zariadenia po vyžiadaní skrytých DP (UPDATEDPS) spojenie zavrú; bežný dotaz pritom zvládnu.
+                // Keď bežný dotaz hneď po tom uspeje, je podozrivé vyžiadanie skrytých DP, nie zariadenie: po 3 takých prípadoch po sebe sa už nežiada.
+                if (Connectivity.classify(e) != ConnFailure.CLOSED) throw e
+                val plain = readPlain(network, d)
+                hiddenMisses.merge(d.devId, 1, Int::plus)
+                CommandLog.addThrottled(d.devId, "hidden-closed", "zariadenie zavrelo spojenie pri vyžiadaní skrytých hodnôt; bežný dotaz prebehol", 60_000)
+                return plain
+            }
             val first = texts.firstOrNull().orEmpty()
             if (first.isBlank()) throw badReply(d, "Zariadenie neposlalo žiadne dáta")
             if (LocalDps.parse(first) == null) throw badReply(d, "Neočakávaná odpoveď zariadenia: $first")
@@ -99,6 +109,11 @@ object DeviceClient {
             if (hidden.any { merged.containsKey(it.toString()) }) hiddenMisses.remove(d.devId) else hiddenMisses.merge(d.devId, 1, Int::plus)
             return merged
         }
+        return readPlain(network, d)
+    }
+
+    /** Bežný dotaz na stav (DP_QUERY) bez vyžiadania skrytých DP. */
+    private fun readPlain(network: Network, d: Device): Map<String, Any> {
         val text = client(network, d).query()
         if (text.isBlank()) throw badReply(d, "Zariadenie neposlalo žiadne dáta")
         val json = try {

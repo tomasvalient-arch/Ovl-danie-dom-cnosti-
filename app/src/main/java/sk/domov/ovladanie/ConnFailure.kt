@@ -52,7 +52,10 @@ object ConnText {
             "Zariadenie spojenie odmietlo – zvyčajne ho práve drží iná appka (Tuya / Smart Life, druhý telefón) alebo je na tejto IP adrese iné zariadenie. " +
                 "Zavri Tuya appku a počkaj chvíľu, appka sa pripojí sama."
         ConnFailure.CLOSED ->
-            "Zariadenie spojenie zavrelo. Býva to dočasné (je zaneprázdnené alebo ho používa iná appka). Appka to skúša sama znova."
+            "Zariadenie sa pripojilo, ale hneď spojenie zavrelo. Najčastejšie to znamená inú verziu protokolu alebo iný local key, než má appka " +
+                "(zariadenie ich bez odpovede zahodí); menej často ho práve drží iná appka (Tuya / Smart Life, druhý telefón). " +
+                "Appka skúša sama znova, hľadá novú IP a vyskúša ostatné verzie protokolu aj kľúč z Tuya cloudu. Môžeš skúsiť aj ručne zmeniť verziu " +
+                "(3.3 / 3.4 / 3.5) v nastaveniach zariadenia."
         ConnFailure.MISMATCH ->
             "Zariadenie odpovedalo, ale appka mu nerozumie: nesedí local key alebo verzia protokolu, alebo je na tejto IP adrese iné zariadenie " +
                 "(router mohol pôvodnú adresu prideliť inému). Appka skúša nájsť novú IP, verziu aj kľúč sama (kľúč berie z Tuya cloudu, ak je nastavený)."

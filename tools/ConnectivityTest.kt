@@ -65,6 +65,18 @@ fun main() {
     check("rada pri neodpovedaní spomína jedno spojenie a Tuya appku", ConnText.advice(ConnFailure.UNREACHABLE).contains("jedno lokálne spojenie") && ConnText.advice(ConnFailure.UNREACHABLE).contains("Tuya"))
     check("rada pri „nesedí“ spomína IP, kľúč aj verziu", ConnText.advice(ConnFailure.MISMATCH).let { it.contains("local key") && it.contains("verzi") && it.contains("IP") })
 
+    check("samoopravy sa skúšajú pri „nesedí“ aj „zavrelo spojenie“, inak nie",
+        Connectivity.shouldHeal(ConnFailure.MISMATCH) && Connectivity.shouldHeal(ConnFailure.CLOSED) &&
+            listOf(ConnFailure.UNREACHABLE, ConnFailure.REFUSED, ConnFailure.NO_IP, ConnFailure.DEVICE, ConnFailure.OTHER, null).none { Connectivity.shouldHeal(it) })
+    check("rada pri „zavrelo spojenie“ spomína verziu protokolu, kľúč a inú appku",
+        ConnText.advice(ConnFailure.CLOSED).let { it.contains("verziu protokolu") && it.contains("local key") && it.contains("Tuya") })
+    check("popis skúšaného nastavenia do denníka neobsahuje kľúč",
+        run {
+            val d0 = dev(); val newKey = "NEWKEY0123456789"
+            val texts = Heal.candidates(d0, newKey).map { Heal.describe(d0, it) }
+            texts == listOf("nový kľúč z cloudu", "verzia 3.4", "verzia 3.5", "nový kľúč z cloudu + verzia 3.4", "nový kľúč z cloudu + verzia 3.5") && texts.none { it.contains(newKey) || it.contains(d0.localKey) }
+        })
+
     // ---------------------------------------------------------------- plán opakovania
     check("pauzy 4, 8, 15, 30 s a potom 60 s", (1..7).map { RetryPlan.delayMs(it) } == listOf(4_000L, 8_000L, 15_000L, 30_000L, 60_000L, 60_000L, 60_000L))
     check("pauza pred prvým neúspechom (0) je 4 s, nikdy menej", RetryPlan.delayMs(0) == 4_000L && RetryPlan.delayMs(-3) == 4_000L)
