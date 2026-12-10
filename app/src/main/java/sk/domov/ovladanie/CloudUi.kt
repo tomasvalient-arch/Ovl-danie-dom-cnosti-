@@ -78,6 +78,7 @@ fun CloudSettingsScreen(vm: HomeViewModel, onBack: () -> Unit, onGuide: () -> Un
     val context = LocalContext.current
     val saved by vm.cloud.collectAsState()
     val test by vm.cloudTest.collectAsState()
+    val fallback by vm.cloudFallback.collectAsState()
     var accessId by remember { mutableStateOf(saved?.accessId ?: "") }
     var secret by remember { mutableStateOf(saved?.accessSecret ?: "") }
     var dc by remember { mutableStateOf(saved?.dataCenter ?: DataCenter.EU) }
@@ -88,7 +89,7 @@ fun CloudSettingsScreen(vm: HomeViewModel, onBack: () -> Unit, onGuide: () -> Un
     DisposableEffect(Unit) { onDispose { vm.clearCloudTest() } }
 
     SettingsSubPage("Tuya cloud", onBack, subtitle = "Nepovinné · vypínanie aj mimo domu") {
-        InfoHint("Cloud slúži na pridávanie a synchronizáciu zariadení (local keys, názvy, popis hodnôt). Ovládanie ide ďalej len cez domácu WiFi. Ručné pridanie a import devices.json fungujú aj bez cloudu.")
+        InfoHint("Cloud slúži na pridávanie a synchronizáciu zariadení (local keys, názvy, popis hodnôt). Ovládanie ide ďalej cez domácu WiFi; cez cloud len ako záloha, keď sa zariadenie lokálne nedá dosiahnuť (nižšie sa dá vypnúť). Ručné pridanie a import devices.json fungujú aj bez cloudu.")
         SettingRow(Sym.help, "Ako získať Access ID a Secret", caption = "Návod na iot.tuya.com", onClick = onGuide)
 
         SectionLabel("Údaje projektu")
@@ -143,6 +144,20 @@ fun CloudSettingsScreen(vm: HomeViewModel, onBack: () -> Unit, onGuide: () -> Un
             is HomeViewModel.CloudTest.Running -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             is HomeViewModel.CloudTest.Done -> NoticeCard(t.message, if (t.ok) NoticeKind.Good else NoticeKind.Warning)
             else -> {}
+        }
+
+        if (saved != null) {
+            SectionLabel("Záloha")
+            DomovCard(padding = 14.dp, spacing = 6.dp) {
+                CheckRow(
+                    title = "Záloha cez Tuya cloud",
+                    caption = "Keď sa zariadenie lokálne nedá dosiahnuť (napr. LED pás, ktorého jediné spojenie drží iná appka alebo brána), " +
+                        "appka ho zobrazí a ovláda cez Tuya cloud („cez cloud“). Lokálne spojenie ostáva hlavné a appka sa k nemu sama vráti. " +
+                        "Treba internet; vypnuté zariadenie (podľa Tuya offline) ostane offline.",
+                    checked = fallback,
+                    onChange = { vm.setCloudFallback(it) },
+                )
+            }
         }
 
         InfoHint("Údaje sú v telefóne zašifrované v Android Keystore. Nie sú v exporte zariadení a appka ich posiela len na server Tuya vo vybranom dátovom centre.")

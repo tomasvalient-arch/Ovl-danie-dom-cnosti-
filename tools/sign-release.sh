@@ -17,7 +17,7 @@ if [ -z "$BT" ]; then
 fi
 [ -x "$BT/apksigner" ] || { echo "Nenašiel som apksigner (build-tools)." >&2; exit 1; }
 IN=app/build/outputs/apk/release/app-release.apk
-OUT="${1:-app/build/outputs/apk/release/app-release-v132.apk}"
+OUT="${1:-app/build/outputs/apk/release/app-release-v133.apk}"
 "$BT/apksigner" sign --ks app/debug.keystore --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android \
     --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT" "$IN"
 RES=$("$BT/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$OUT")

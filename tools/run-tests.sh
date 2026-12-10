@@ -23,6 +23,9 @@ PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/ConnFailure.kt $S/Light.kt $S
 javac -d "$OUT/tuya" $S/tuya/TuyaDevice.java
 kotlinc -cp "$OUT/stubs:$JSON:$OUT/tuya" $PURE $S/Connectivity.kt tools/ConnectivityTest.kt -include-runtime -d "$OUT/connectivity.jar" 2>/dev/null
 java -cp "$OUT/connectivity.jar:$OUT/stubs:$JSON:$OUT/tuya" ConnectivityTestKt
+# záloha cez Tuya cloud (1.84.3): kedy, šetrenie volaní, kódy funkcií pre príkaz, online z podrobností zariadenia
+kotlinc -cp "$OUT/stubs:$JSON" $PURE $S/CloudFallback.kt tools/CloudFallbackTest.kt -include-runtime -d "$OUT/cloudfallback.jar" 2>/dev/null
+java -cp "$OUT/cloudfallback.jar:$OUT/stubs:$JSON" CloudFallbackTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/SchemaTest.kt -include-runtime -d "$OUT/schema.jar" 2>/dev/null
 java -cp "$OUT/schema.jar:$OUT/stubs:$JSON" SchemaTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/CloudTest.kt -include-runtime -d "$OUT/cloud.jar" 2>/dev/null

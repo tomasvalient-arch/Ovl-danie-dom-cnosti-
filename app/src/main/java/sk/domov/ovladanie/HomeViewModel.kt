@@ -196,16 +196,45 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     private val failures = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val retryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private fun noteFailure(id: String) {
+    /** Druh posledného lokálneho zlyhania zariadenia (samoopravy ho potrebujú aj vtedy, keď zariadenie ide cez cloud a jeho stav je „online“). */
+    private val lastFailKind = java.util.concurrent.ConcurrentHashMap<String, ConnFailure>()
+
+    private fun noteFailure(id: String, kind: ConnFailure? = null) {
         val n = (failures[id] ?: 0) + 1
         failures[id] = n
         retryAt[id] = System.currentTimeMillis() + RetryPlan.delayMs(n)
+        if (kind != null) lastFailKind[id] = kind
     }
 
     private fun noteSuccess(id: String) {
         failures.remove(id)
         retryAt.remove(id)
+        lastFailKind.remove(id)
     }
+
+    private fun failKind(id: String): ConnFailure? = (_states.value[id] as? DeviceState.Error)?.kind ?: lastFailKind[id]
+
+    // ---- záloha cez Tuya cloud (1.84.3), pozri CloudFallback.kt
+
+    private val fbPrefs = app.getSharedPreferences("domov_cloud_fallback", android.content.Context.MODE_PRIVATE)
+    private val _cloudFallback = MutableStateFlow(fbPrefs.getBoolean("enabled", true))
+
+    /** Záloha cez Tuya cloud zapnutá? (Nastavenia › Tuya cloud; predvolene áno, použije sa len s nastaveným cloudom.) */
+    val cloudFallback: StateFlow<Boolean> = _cloudFallback
+
+    /** Zariadenia (id), ktoré sa práve zobrazujú a ovládajú cez cloud, lebo lokálne spojenie nejde. */
+    private val _viaCloud = MutableStateFlow<Set<String>>(emptySet())
+    val viaCloud: StateFlow<Set<String>> = _viaCloud
+
+    /** Kedy sa naposledy čítalo z cloudu pre zariadenie a či to uspelo (šetrenie volaní). */
+    private val fbReadAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val fbReadOk = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** Kódy vlastností z cloudu (devId -> DP -> kód); príkaz cez cloud ich použije, keď zariadenie nemá popis hodnôt. */
+    private val fbCodes = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+
+    /** Posledný stav zariadenia zobrazený cez cloud (po neúspešnom príkaze sa UI vráti k nemu). */
+    private val fbLast = java.util.concurrent.ConcurrentHashMap<String, Map<String, Any>>()
 
     init {
         // Offline zariadenie sa kým je appka otvorená na WiFi samo skúša znova (po 4, 8, 15, 30 a potom každých 60 s).
@@ -218,7 +247,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
                     val now = System.currentTimeMillis()
                     val onWifi = _wifi.value != null && !_demo.value
                     val due = _devices.value.filter { d ->
-                        RetryPlan.due(_states.value[d.id] is DeviceState.Error, d.isSub, retryAt[d.id], now, _foreground.value, onWifi)
+                        RetryPlan.due(_states.value[d.id] is DeviceState.Error || d.id in _viaCloud.value, d.isSub, retryAt[d.id], now, _foreground.value, onWifi)
                     }
                     if (due.isNotEmpty()) withContext(Dispatchers.Main) { due.forEach { refresh(it, quiet = true) } }
                 } catch (e: Exception) {
@@ -497,14 +526,47 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!refreshing.add(device.id)) return
         viewModelScope.launch(safe) {
             try {
-                val result = withContext(Dispatchers.IO) { runCatching { DeviceClient.readState(network, device) } }
-                val wasOnline = _states.value[device.id] is DeviceState.Online
-                if (quiet && result.isFailure && wasOnline) return@launch
-                apply(device, result)
+                readAndApply(device, network, quiet)
             } finally {
                 refreshing.remove(device.id)
             }
         }
+    }
+
+    /**
+     * Prečíta stav lokálne a premietne ho do appky. Keď lokálne spojenie zlyhá a je zapnutá záloha cez Tuya cloud (CloudFallback),
+     * zariadenie sa zobrazí so stavom z cloudu („cez cloud“), kým sa lokálne spojenie neobnoví; samoopravy a hľadanie novej IP
+     * bežia ďalej. Zariadenie, ktoré Tuya hlási offline, ostane offline.
+     */
+    private suspend fun readAndApply(device: Device, network: Network, quiet: Boolean) {
+        val result = withContext(Dispatchers.IO) { runCatching { DeviceClient.readState(network, device) } }
+        val failure = result.exceptionOrNull()
+        val inCloud = device.id in _viaCloud.value
+        // pravidelné obnovovanie na pozadí: ojedinelé zlyhanie zariadenia, ktoré bolo lokálne v poriadku, sa ignoruje
+        val wasLocalOnline = _states.value[device.id] is DeviceState.Online && !inCloud
+        if (quiet && failure != null && wasLocalOnline) return
+        if (failure != null && CloudFallback.applicable(Connectivity.classify(failure))) {
+            when (val fb = cloudFallbackRead(device, force = !quiet)) {
+                is FbRead.Values -> {
+                    onLocalFailure(device, failure)
+                    applyCloud(device, fb.values)
+                    return
+                }
+                FbRead.Throttled -> {
+                    if (inCloud) {
+                        // cloud sa práve pýtal: ostáva posledný stav z cloudu, lokálne sa skúša ďalej;
+                        // po (neúspešnom) príkaze sa vráti posledný potvrdený stav, nie zobrazená „nádej“
+                        onLocalFailure(device, failure)
+                        if (!quiet) fbLast[device.id]?.let { applyCloud(device, it) }
+                        return
+                    }
+                }
+                is FbRead.None -> {}
+            }
+        }
+        // lokálne zlyhalo a cloud nepomohol (alebo nie je zapnutý): už sa nezobrazuje „cez cloud“
+        if (failure != null && inCloud) _viaCloud.value = _viaCloud.value - device.id
+        apply(device, result)
     }
 
     /** Nastaví jednu hodnotu (Boolean, číslo alebo text) a potom znova načíta stav zariadenia. */
@@ -532,17 +594,31 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         // pomalé zariadenie (BW-CLT1 ~1 s na príkaz) po 400 ms ešte hlási starý stav; krátko ho nenecháme prepísať to, čo sme poslali
         // (inak by sa vypnuté hlavné svetlo v appke znova ukázalo ako zapnuté a ďalší príkaz by ho naozaj zapol)
         dragGuard.release(device.id, values)
-        apply(device, Result.success(current + values)) // okamžitá odozva v UI
+        apply(device, Result.success(current + values), optimistic = true) // okamžitá odozva v UI
         viewModelScope.launch(safe) {
+            // zariadenie, ktoré sa už zobrazuje cez cloud: príkaz ide rovno cez cloud (lokálne by zlyhal až po ~1 s); ak zlyhá aj cloud, skúsi sa lokálne
+            var cloudErr: Throwable? = null
+            if (device.id in _viaCloud.value && cloudFallbackEligible(device)) {
+                val c = withContext(Dispatchers.IO) { runCatching { sendViaCloud(device, values) } }
+                if (c.isSuccess) {
+                    applyCloud(device, valuesOf(device) + values)
+                    return@launch
+                }
+                cloudErr = c.exceptionOrNull()
+            }
             val sent = withContext(Dispatchers.IO) {
                 runCatching { DeviceClient.setValues(network, device, values) }
             }
-            sent.onFailure { _notice.value = "Príkaz sa nepodaril. " + DeviceClient.describe(it) }
-            delay(400) // zariadenie potrebuje chvíľu, kým zmenu premietne do stavu
-            val result = withContext(Dispatchers.IO) {
-                runCatching { DeviceClient.readState(network, device) }
+            val err = sent.exceptionOrNull()
+            if (err != null) {
+                if (cloudErr != null) {
+                    _notice.value = "Príkaz sa nepodaril. " + CloudFallback.failureText(DeviceClient.describe(err), CloudParse.describe(cloudErr))
+                } else if (commandAfterLocalFailure(device, values, err)) {
+                    return@launch
+                }
             }
-            apply(device, result)
+            delay(400) // zariadenie potrebuje chvíľu, kým zmenu premietne do stavu
+            readAndApply(device, network, quiet = false)
         }
     }
 
@@ -576,21 +652,21 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             if (cur == null) return
             dragGuard.drag(device.id, values)
             setState(device.id, DeviceState.Online(cur + values)) // obrazovka hneď ukazuje novú hodnotu
-            throttleFor(device, network).offer(values)
+            // cez cloud sa priebežné hodnoty neposielajú (limity volaní, ~1 s na príkaz); ide len konečná hodnota po pustení
+            if (device.id !in _viaCloud.value) throttleFor(device, network).offer(values)
         }
     }
 
     private fun finishLive(device: Device, network: android.net.Network, throttle: LiveThrottle<Map<String, Any>>, values: Map<String, Any>) {
         dragGuard.release(device.id, values)
         val current = (_states.value[device.id] as? DeviceState.Online)?.values ?: emptyMap()
-        apply(device, Result.success(current + values))
+        apply(device, Result.success(current + values), optimistic = true)
         throttle.finish(values) { err ->
             viewModelScope.launch(safe) {
-                if (err != null) _notice.value = "Príkaz sa nepodaril. " + DeviceClient.describe(err)
+                if (err != null && commandAfterLocalFailure(device, values, err)) return@launch
                 delay(400)
                 if (throttle.busy) return@launch // medzitým začalo ďalšie ťahanie
-                val result = withContext(Dispatchers.IO) { runCatching { DeviceClient.readState(network, device) } }
-                apply(device, result)
+                readAndApply(device, network, quiet = false)
             }
         }
     }
@@ -818,7 +894,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         val ids = _devices.value
             .filter { d ->
                 !d.isSub && !Gateways.isGateway(d) &&
-                    Connectivity.shouldHeal((_states.value[d.id] as? DeviceState.Error)?.kind) &&
+                    Connectivity.shouldHeal(failKind(d.id)) &&
                     Heal.due(lastHeal[d.id], now)
             }
             .map { it.id }
@@ -833,7 +909,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             if (_wifi.value == null || _demo.value) return
             // aktuálne nastavenia; medzitým sa zariadenie mohlo pripojiť (napr. po oprave IP) alebo zmeniť
             val d = _devices.value.firstOrNull { it.id == id } ?: continue
-            if (!Connectivity.shouldHeal((_states.value[id] as? DeviceState.Error)?.kind)) continue
+            if (!Connectivity.shouldHeal(failKind(id))) continue
             lastHeal[id] = System.currentTimeMillis()
             val cloudKey = cloudKeys[d.devId]
             val healed = withContext(Dispatchers.IO) {
@@ -856,7 +932,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** Zapíše výsledok do stavu appky, do cache pre widgety a prekreslí widgety. */
-    private fun apply(device: Device, rawResult: Result<Map<String, Any>>) {
+    private fun apply(device: Device, rawResult: Result<Map<String, Any>>, optimistic: Boolean = false) {
         val failure = rawResult.exceptionOrNull()
         if (Connectivity.shouldRescan(failure)) autoFixIp()
         if (failure != null && Connectivity.shouldHeal(Connectivity.classify(failure))) healSoon()
@@ -868,7 +944,11 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             runCatching { dragGuard.filter(device.id, previous, kept) }.getOrDefault(kept)
         }
         result.onSuccess {
-            noteSuccess(device.id)
+            // okamžitá odozva po príkaze (optimistic) nič nehovorí o spojení: nemení pauzy pred ďalším pokusom ani „cez cloud“
+            if (!optimistic) {
+                noteSuccess(device.id)
+                if (device.id in _viaCloud.value) _viaCloud.value = _viaCloud.value - device.id // lokálne spojenie je späť
+            }
             // denník: zmena zapnuté/vypnuté, ktorú appka vidí (po príkaze alebo pri čítaní stavu)
             runCatching {
                 val dp = powerDpOf(device, it)
@@ -878,7 +958,9 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             _known.value = _known.value + (device.id to it)
             ownCacheWrite = true
-            try { StateCache.save(app, device.id, it) } finally { ownCacheWrite = false }
+            try {
+                StateCache.save(app, device.id, it, if (optimistic && device.id in _viaCloud.value) StateCache.SRC_CLOUD else StateCache.SRC_WIFI)
+            } finally { ownCacheWrite = false }
             Fryer.detect(it)?.let { f -> (it[f.mode] as? String)?.let { m -> ModeMemory.remember(app, device.id, m) } }
             // upozornenia fritézy (aj keď služba na pozadí nebeží, kým je appka otvorená)
             if (!_demo.value && Fryer.detect(it) != null) {
@@ -892,7 +974,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             result.fold(
                 onSuccess = { DeviceState.Online(it) },
                 onFailure = {
-                    noteFailure(device.id)
+                    noteFailure(device.id, Connectivity.classify(it))
                     DeviceState.Error(DeviceClient.describe(it), Connectivity.classify(it))
                 },
             ),
@@ -901,6 +983,145 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun setState(id: String, state: DeviceState) {
         _states.value = _states.value + (id to state)
+    }
+
+    // ------------------------------------------------------------ záloha cez Tuya cloud (1.84.3)
+
+    /** Výsledok pokusu prečítať zariadenie z cloudu, keď lokálne spojenie nejde. */
+    private sealed interface FbRead {
+        data class Values(val values: Map<String, Any>) : FbRead
+        /** Cloud sa nepýtal (príliš skoro po predošlom čítaní). */
+        data object Throttled : FbRead
+        /** Cloud nepomôže (vypnutý, zariadenie offline aj podľa Tuya, chyba). */
+        data class None(val why: String) : FbRead
+    }
+
+    fun setCloudFallback(on: Boolean) {
+        fbPrefs.edit().putBoolean("enabled", on).apply()
+        _cloudFallback.value = on
+        if (!on) _viaCloud.value = emptySet()
+        refreshAll() // zapnuté: offline zariadenia hneď skúsia cloud; vypnuté: vrátia sa k lokálnemu stavu (alebo „offline“)
+    }
+
+    /** Pre toto zariadenie sa môže použiť záloha cez cloud (zapnutá, cloud nastavený, nie ukážka, nie podzariadenie/brána)? */
+    private fun cloudFallbackEligible(d: Device): Boolean =
+        _cloudFallback.value && !_demo.value && _cloud.value?.isComplete == true && CloudFallback.eligible(d, Gateways.isGateway(d))
+
+    private fun fbClient(): TuyaCloudClient {
+        val config = _cloud.value?.takeIf { it.isComplete } ?: throw IllegalStateException("Tuya cloud nie je nastavený")
+        return cloudClient ?: TuyaCloudClient(config).also { cloudClient = it }
+    }
+
+    private fun rememberCodes(device: Device, props: List<ShadowProp>) {
+        val codes = props.filter { it.code.isNotBlank() }.associate { it.dp.toString() to it.code }
+        if (codes.isNotEmpty()) fbCodes[device.id] = codes
+    }
+
+    /** Lokálne čítanie/príkaz zlyhalo: samoopravy a hľadanie novej IP bežia ďalej, pauzy pred ďalším pokusom rastú. */
+    private fun onLocalFailure(device: Device, failure: Throwable) {
+        val kind = Connectivity.classify(failure)
+        noteFailure(device.id, kind)
+        if (Connectivity.shouldRescan(failure)) autoFixIp()
+        if (Connectivity.shouldHeal(kind)) healSoon()
+    }
+
+    /**
+     * Prečíta zariadenie z Tuya cloudu (poslať appka sama, keď lokálne spojenie nejde). Zariadenie, ktoré je podľa Tuya offline
+     * (vytiahnuté zo zásuvky), ostane offline. Volania cloudu sa šetria (CloudFallback.readDue).
+     */
+    private suspend fun cloudFallbackRead(device: Device, force: Boolean): FbRead {
+        if (!cloudFallbackEligible(device)) return FbRead.None("záloha cez cloud nie je zapnutá")
+        val now = System.currentTimeMillis()
+        val due = synchronized(fbReadAt) {
+            val ok = CloudFallback.readDue(fbReadAt[device.id], fbReadOk[device.id] == true, now, force)
+            if (ok) { fbReadAt[device.id] = now; fbReadOk[device.id] = false }
+            ok
+        }
+        if (!due) return FbRead.Throttled
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching<FbRead> {
+                val client = fbClient()
+                val online = client.isOnline(device.devId)
+                if (online == false) return@runCatching FbRead.None("Tuya hlási zariadenie ako offline")
+                val props = client.shadow(device.devId)
+                rememberCodes(device, props)
+                if (props.none { it.value != null }) return@runCatching FbRead.None("cloud nemá hodnoty zariadenia")
+                val meta = StateCache.meta(app, device.id)
+                val merged = CloudState.merge(StateCache.load(app, device.id), meta?.time ?: 0L, StateCache.observed(meta), props, now)
+                    ?: return@runCatching FbRead.Throttled // medzitým sa zapísal novší stav
+                FbRead.Values(CloudFallback.sanitize(merged))
+            }
+        }
+        val r = outcome.getOrElse { e ->
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val text = CloudParse.describe(e)
+            CommandLog.addThrottled(device.devId, "cloud-read", "záloha cez cloud: čítanie nejde – $text", 60_000)
+            return FbRead.None(text)
+        }
+        if (r is FbRead.Values) fbReadOk[device.id] = true
+        else if (r is FbRead.None) CommandLog.addThrottled(device.devId, "cloud-none", "záloha cez cloud: ${r.why}", 60_000)
+        return r
+    }
+
+    /** Zobrazí stav prečítaný z cloudu; zariadenie sa označí „cez cloud“, kým sa lokálne spojenie neobnoví. */
+    private fun applyCloud(device: Device, values: Map<String, Any>) {
+        if (dragGuard.active(device.id)) return
+        if (device.id !in _viaCloud.value) {
+            _viaCloud.value = _viaCloud.value + device.id
+            CommandLog.add(device.devId, "lokálne spojenie nejde – zobrazené a ovládané cez Tuya cloud (lokálne sa skúša ďalej)")
+        }
+        fbLast[device.id] = values
+        _known.value = _known.value + (device.id to values)
+        ownCacheWrite = true
+        try { StateCache.save(app, device.id, values, StateCache.SRC_CLOUD) } finally { ownCacheWrite = false }
+        setState(device.id, DeviceState.Online(values))
+        DomovWidgetProvider.redrawAll(app)
+    }
+
+    /**
+     * Príkaz cez Tuya cloud (jediný zápis, ktorý poistka TuyaWriteGuard pustí). Kódy funkcií: najprv z popisu hodnôt zariadenia,
+     * ak ich cloud nepozná, druhý pokus s kódmi z cloudu. Blokuje – volať mimo hlavného vlákna.
+     */
+    private fun sendViaCloud(device: Device, values: Map<String, Any>) {
+        val client = fbClient()
+        val schemaCodes = device.schema.mapValues { it.value.code }
+        var shadow = fbCodes[device.id] ?: emptyMap()
+        var cmds = CloudFallback.commands(values, schemaCodes, shadow)
+        if (cmds == null && shadow.isEmpty()) {
+            rememberCodes(device, client.shadow(device.devId))
+            shadow = fbCodes[device.id] ?: emptyMap()
+            cmds = CloudFallback.commands(values, schemaCodes, shadow)
+        }
+        if (cmds == null) throw IllegalStateException("cloud nepozná kódy funkcií tohto zariadenia")
+        try {
+            client.sendCommands(device.devId, cmds)
+        } catch (e: CloudException) {
+            if (e.code in TuyaCloudClient.AUTH_ERRORS) throw e
+            val alt = CloudFallback.alternativeCommands(values, schemaCodes, shadow) ?: throw e
+            try { client.sendCommands(device.devId, alt) } catch (e2: CloudException) { throw e }
+        }
+    }
+
+    /**
+     * Lokálny príkaz zlyhal: skúsi ho cez cloud, ak sa dá. True = príkaz prešiel cez cloud (stav je už premietnutý);
+     * false = nepodarilo sa (upozornenie je zobrazené) a treba stav prečítať znova.
+     */
+    private suspend fun commandAfterLocalFailure(device: Device, values: Map<String, Any>, err: Throwable): Boolean {
+        val localText = DeviceClient.describe(err)
+        if (!CloudFallback.applicable(Connectivity.classify(err)) || !cloudFallbackEligible(device)) {
+            _notice.value = "Príkaz sa nepodaril. $localText"
+            return false
+        }
+        onLocalFailure(device, err)
+        val c = withContext(Dispatchers.IO) { runCatching { sendViaCloud(device, values) } }
+        val cloudErr = c.exceptionOrNull()
+        if (cloudErr == null) {
+            applyCloud(device, valuesOf(device) + values)
+            return true
+        }
+        if (cloudErr is kotlinx.coroutines.CancellationException) throw cloudErr
+        _notice.value = "Príkaz sa nepodaril. " + CloudFallback.failureText(localText, CloudParse.describe(cloudErr))
+        return false
     }
 
     // ------------------------------------------------------------ Tuya cloud (voliteľný)
@@ -935,6 +1156,8 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     fun clearCloud() {
         cloudStore.clear()
         _cloud.value = null
+        _viaCloud.value = emptySet()
+        refreshAll() // zariadenia zobrazené cez cloud sa vrátia k lokálnemu stavu (alebo „offline“)
         _cloudTest.value = CloudTest.Idle
         resetCloudCache()
     }

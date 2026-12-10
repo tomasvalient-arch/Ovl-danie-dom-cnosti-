@@ -126,6 +126,7 @@ internal fun HomeMain(
 ) {
     val context = LocalContext.current
     val known by vm.known.collectAsState()
+    val viaCloud by vm.viaCloud.collectAsState()
     val demo by vm.demo.collectAsState()
     val message by vm.message.collectAsState()
     val snackbar = remember { SnackbarHostState() }
@@ -379,6 +380,7 @@ internal fun HomeMain(
                         state = states[device.id] ?: DeviceState.Loading,
                         known = values(device),
                         wifiOn = wifiOn,
+                        viaCloud = device.id in viaCloud,
                         meta = metas[device.id],
                         onOpen = { onOpen(device.id) },
                         onLongPress = { moving = device },
@@ -595,6 +597,7 @@ private fun Tile(
     state: DeviceState,
     known: Map<String, Any>,
     wifiOn: Boolean,
+    viaCloud: Boolean,
     meta: StateCache.Meta?,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
@@ -659,7 +662,8 @@ private fun Tile(
                         // od 1.84.1 aj dôvod: „Offline · neodpovedá“, „Offline · odmieta spojenie“, „Offline · nesedí kľúč alebo IP“…
                         offline -> ConnText.tile((state as? DeviceState.Error)?.kind)
                         stale -> lastKnownText(device, values!!, power != null || multi != null, on, meta)
-                        else -> tileStatus(device, state)
+                        // od 1.84.3 „· cez cloud“, keď lokálne spojenie nejde a zariadenie sa ovláda cez Tuya cloud
+                        else -> CloudFallback.tileText(tileStatus(device, state), viaCloud)
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = when {

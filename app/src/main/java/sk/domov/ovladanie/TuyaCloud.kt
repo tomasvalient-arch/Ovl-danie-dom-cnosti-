@@ -341,6 +341,9 @@ class TuyaCloudClient(
     fun shadow(devId: String): List<ShadowProp> =
         CloudParse.shadow(request("GET", "/v2.0/cloud/thing/$devId/shadow/properties").optJSONObject("result"))
 
+    /** Je zariadenie podľa Tuya cloudu online? (GET /v1.0/devices/{id}, len čítanie.) Null = cloud to nepovedal. */
+    fun isOnline(devId: String): Boolean? = CloudParse.online(request("GET", "/v1.0/devices/$devId").optJSONObject("result"))
+
     /**
      * Pošle zariadeniu príkaz cez cloud (ako tinytuya Cloud.sendcommand): POST /v1.0/iot-03/devices/{id}/commands
      * s telom {"commands": [{"code": "switch_led", "value": false}]}. Pri chybe vyhodí CloudException.
@@ -483,6 +486,16 @@ object CloudParse {
             }
         }
         return out
+    }
+
+    /** Stav „online“ z podrobností zariadenia (result.online, inak result.is_online); null = údaj chýba. */
+    fun online(result: JSONObject?): Boolean? {
+        if (result == null) return null
+        for (name in listOf("online", "is_online")) {
+            val v = result.opt(name)
+            if (v is Boolean) return v
+        }
+        return null
     }
 
     /** Posledné hodnoty z /shadow/properties: result.properties[{code, dp_id, type, value}]. */

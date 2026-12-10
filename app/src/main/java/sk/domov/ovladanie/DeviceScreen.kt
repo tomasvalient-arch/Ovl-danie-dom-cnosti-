@@ -38,6 +38,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -93,9 +94,11 @@ fun DeviceScreen(
     }
 
     val values = (state as? DeviceState.Online)?.values
+    val viaCloudSet by vm.viaCloud.collectAsState()
+    val viaCloud = device.id in viaCloudSet
     val kindTitle = values?.let { deviceKindTitle(device, it) } ?: "Zariadenie"
     val subtitle = when (state) {
-        is DeviceState.Online -> "$kindTitle · online"
+        is DeviceState.Online -> CloudFallback.tileText("$kindTitle · online", viaCloud)
         is DeviceState.Loading -> "$kindTitle · pripájam sa…"
         is DeviceState.Error -> "$kindTitle · offline"
     }
@@ -162,6 +165,7 @@ fun DeviceScreen(
         ) {
             if (!wifiOn) WifiBanner()
             if (notice != null) NoticeBanner(message = notice, onDismiss = { vm.dismissNotice() })
+            if (viaCloud && state is DeviceState.Online) NoticeCard(CloudFallback.NOTE)
             when (state) {
                 is DeviceState.Loading -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 is DeviceState.Error -> ErrorBox(message = state.message, kind = state.kind, onRetry = { vm.refresh(device) })
