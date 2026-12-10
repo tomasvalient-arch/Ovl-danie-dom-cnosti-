@@ -13,7 +13,7 @@ import org.json.JSONObject
 
 /** Časti karty Domov, v poradí zhora nadol. */
 enum class HomeSection {
-    GREET, COOK, ALL_OFF, WHO, SUN, WEATHER, MOON, TODAY, SHOP, DEVICES,
+    GREET, COOK, ALL_OFF, WHO, SUN, WEATHER, MOON, TODAY, SHOP, REMIND, DEVICES,
 }
 
 /** Viditeľnosť častí na karte Domov. Chýbajúci kľúč = zapnuté (pôvodné správanie). */
@@ -27,6 +27,8 @@ data class HomeLayout(
     val moon: Boolean = true,
     val today: Boolean = true,
     val shop: Boolean = true,
+    /** Karta Pripomienky pod Nákupom (od 1.74.0). */
+    val remind: Boolean = true,
     val devices: Boolean = true,
 ) {
     fun on(s: HomeSection): Boolean = when (s) {
@@ -39,6 +41,7 @@ data class HomeLayout(
         HomeSection.MOON -> moon
         HomeSection.TODAY -> today
         HomeSection.SHOP -> shop
+        HomeSection.REMIND -> remind
         HomeSection.DEVICES -> devices
     }
 
@@ -52,13 +55,14 @@ data class HomeLayout(
         HomeSection.MOON -> copy(moon = v)
         HomeSection.TODAY -> copy(today = v)
         HomeSection.SHOP -> copy(shop = v)
+        HomeSection.REMIND -> copy(remind = v)
         HomeSection.DEVICES -> copy(devices = v)
     }
 
     /** Zapnúť alebo vypnúť všetky časti naraz. */
     fun all(on: Boolean) = if (on) HomeLayout() else HomeLayout(
         greet = false, cook = false, allOff = false, who = false, sun = false,
-        weather = false, moon = false, today = false, shop = false, devices = false,
+        weather = false, moon = false, today = false, shop = false, remind = false, devices = false,
     )
 
     val onCount: Int get() = HomeSection.entries.count { on(it) }
@@ -95,7 +99,7 @@ data class HomeLayout(
      */
     fun toPrefs(): String = JSONObject()
         .put("greet", greet).put("cook", cook).put("allOff", allOff)
-        .put("who", who).put("sun", sun).put("today", today).put("shop", shop).put("devices", devices)
+        .put("who", who).put("sun", sun).put("today", today).put("shop", shop).put("remind", remind).put("devices", devices)
         .toString()
 
     companion object {
@@ -113,7 +117,7 @@ data class HomeLayout(
                     greet = flag(o, "greet"), cook = flag(o, "cook"), allOff = flag(o, "allOff"),
                     who = flag(o, "who"), sun = flag(o, "sun"),
                     weather = weather, moon = moon,
-                    today = flag(o, "today"), shop = flag(o, "shop"), devices = flag(o, "devices"),
+                    today = flag(o, "today"), shop = flag(o, "shop"), remind = flag(o, "remind"), devices = flag(o, "devices"),
                 )
             } catch (e: Exception) {
                 HomeLayout(weather = weather, moon = moon)

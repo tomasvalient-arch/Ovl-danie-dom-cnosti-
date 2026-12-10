@@ -428,6 +428,8 @@ object HouseSyncEngine {
             val (got, prev) = HouseholdStore.receiveNet(c, inc) ?: continue
             // doma to vidno aj z WiFi; mimo domu jeden zápis do denníka pri zmene (opakované „doma“ nič nepíše)
             if (!selfHome && !hidden) HousePresence.changeText(prev, got, now)?.let { PresenceStore.log(c, it) }
+            // pripomienky „keď niekto príde domov“: člen bol preukázateľne preč a teraz je doma
+            if (prev != null && !prev.home && got.home) RemindersAlarm.onArrival(c, got.name)
         }
     }
 
@@ -484,6 +486,7 @@ object HouseSyncEngine {
         val recIn = ArrayList<Meals.Recipe>()
         val mealIn = ArrayList<Meals.Meal>()
         val panIn = ArrayList<Meals.PantryItem>()
+        val remIn = ArrayList<Reminder>()
         for (rec in prunedIn) {
             when (rec.optString("k")) {
                 HouseSync.KIND_EVENT -> eventFrom(rec)?.let { evIn += it }
@@ -491,10 +494,12 @@ object HouseSyncEngine {
                 HouseSync.KIND_RECIPE -> recipeFrom(rec)?.let { recIn += it }
                 HouseSync.KIND_MEAL -> mealFrom(rec)?.let { mealIn += it }
                 HouseSync.KIND_PANTRY -> pantryFrom(rec)?.let { panIn += it }
+                HouseSync.KIND_REMIND -> remindFrom(rec)?.let { remIn += it }
             }
         }
-        if (evIn.isEmpty() && shIn.isEmpty() && recIn.isEmpty() && mealIn.isEmpty() && panIn.isEmpty()) return
+        if (evIn.isEmpty() && shIn.isEmpty() && recIn.isEmpty() && mealIn.isEmpty() && panIn.isEmpty() && remIn.isEmpty()) return
         var shopChanges: List<ShopChange> = emptyList()
+        var remindChanges: List<RemindChange> = emptyList()
         applyingHere.set(true)
         try {
             // zlúčenie prebehne atomicky v úložisku (aktuálny stav + LWW v jednom zámku)
@@ -503,11 +508,15 @@ object HouseSyncEngine {
             if (recIn.isNotEmpty()) MealsStore.mergeIncomingRecipes(c, recIn)
             if (mealIn.isNotEmpty()) MealsStore.mergeIncomingMeals(c, mealIn)
             if (panIn.isNotEmpty()) MealsStore.mergeIncomingPantry(c, panIn)
+            if (remIn.isNotEmpty()) remindChanges = RemindersStore.mergeIncomingChanges(c, remIn)
         } finally {
             applyingHere.remove()
         }
         // upozornenie až po zlúčení a mimo zámku; chyba upozornenia nesmie pokaziť synchronizáciu
         if (!quiet && shopChanges.isNotEmpty()) runCatching { ShoppingNotify.onRemoteChanges(c, shopChanges) }
+        if (!quiet && remindChanges.isNotEmpty()) runCatching { RemindersNotify.onRemoteChanges(c, remindChanges) }
+        // 1.75.0: starší telefón môže znova poslať spoločnú „pre seba“ – hneď sa zmení na súkromnú (bez duplikátu)
+        if (remIn.isNotEmpty()) runCatching { RemindersStore.migrate(c) }
     }
 
     private fun allRecords(c: Context): List<JSONObject> {
@@ -517,7 +526,8 @@ object HouseSyncEngine {
         val rec = MealsStore.recipes(c).map { recipeRecord(it) }
         val meal = MealsStore.meals(c).map { mealRecord(it) }
         val pan = MealsStore.pantry(c).map { pantryRecord(it) }
-        return HouseSync.pruneTombstones(ev + sh + rec + meal + pan, now)
+        val rem = Reminders.forSync(RemindersStore.all(c)).map { remindRecord(it) }
+        return HouseSync.pruneTombstones(ev + sh + rec + meal + pan + rem, now)
     }
 
     private fun pendingRecords(c: Context, keys: List<String>): List<JSONObject> {
@@ -551,6 +561,20 @@ object HouseSyncEngine {
             updatedAt = rec.optLong("u"),
             deleted = rec.optBoolean("x"),
             deviceId = rec.optString("d"),
+        )
+    }
+
+    private fun remindRecord(r: Reminder): JSONObject =
+        HouseSync.record(HouseSync.KIND_REMIND, r.id, r.updatedAt, r.deviceId, r.deleted, Reminders.toObj(r))
+
+    private fun remindFrom(rec: JSONObject): Reminder? {
+        val payload = rec.optJSONObject("p") ?: return null
+        return Reminders.fromObj(payload)?.copy(
+            id = rec.optString("i").ifBlank { payload.optString("i") },
+            updatedAt = rec.optLong("u"),
+            deleted = rec.optBoolean("x"),
+            deviceId = rec.optString("d"),
+            mine = false,
         )
     }
 

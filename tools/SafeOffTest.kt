@@ -37,28 +37,28 @@ fun main() {
     val cfg = PresenceConfig(departIds = setOf("1", "2", "3"))
 
     // ---- reprodukcia chyby: predtým offCommand pre vypnutú fritézu poslal {"1": false} (BH-AF2 to berie ako tlačidlo a spustí Chips 20 min)
-    check("chyba: fritéza už nedostane hlavný vypínač (offCommand = null)", Scenes.offCommand(fryer, AF2_OFF) == null && Scenes.offCommand(fryer, AF2_STANDBY) == null)
+    check("chyba: fritéza už nedostane hlavný vypínač (offCommand = null)", AllOff.offCommand(fryer, AF2_OFF) == null && AllOff.offCommand(fryer, AF2_STANDBY) == null)
 
     for ((label, fv) in listOf("vypnutá" to AF2_OFF, "pohotovosť" to AF2_STANDBY)) {
         val vals = mapOf("1" to fv, "2" to STRIP + ("1" to false), "3" to LIGHT_OFF)
-        val steps = Scenes.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { true }
+        val steps = AllOff.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { true }
         val f = steps.first { it.device.id == "1" }
         check("Všetko vypnúť, fritéza $label: nič sa jej nepošle", f is OffStep.Idle)
-        check("Všetko vypnúť, fritéza $label: žiadny príkaz na fritézu", Scenes.sends(steps).none { it.first.id == "1" })
+        check("Všetko vypnúť, fritéza $label: žiadny príkaz na fritézu", AllOff.sends(steps).none { it.first.id == "1" })
         check("Všetko vypnúť, fritéza $label: nič sa nezapína", noTurnOn(steps))
-        check("Všetko vypnúť, svetlá už zhasnuté: nič sa neposiela", Scenes.sends(steps).isEmpty())
+        check("Všetko vypnúť, svetlá už zhasnuté: nič sa neposiela", AllOff.sends(steps).isEmpty())
     }
     run {
         val vals = mapOf("1" to AF2_RUNNING, "2" to STRIP, "3" to LIGHT_ON)
-        val steps = Scenes.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { true }
-        val plan = Scenes.sends(steps).associate { it.first.id to it.second }
+        val steps = AllOff.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { true }
+        val plan = AllOff.sends(steps).associate { it.first.id to it.second }
         check("Všetko vypnúť, fritéza varí: len Stop {2:false}", plan["1"] == mapOf<String, Any>("2" to false))
         check("Všetko vypnúť: svetlá sa vypnú", plan["2"] == mapOf<String, Any>("1" to false) && plan["3"] == mapOf<String, Any>("20" to false))
         check("Všetko vypnúť, fritéza varí: nič sa nezapína", noTurnOn(steps))
     }
     run {
         val vals = mapOf("1" to AF2_RUNNING, "2" to STRIP, "3" to LIGHT_ON)
-        val steps = Scenes.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { it.id != "1" }
+        val steps = AllOff.allOffSteps(cfg, devices, { vals[it.id] ?: emptyMap() }) { it.id != "1" }
         val f = steps.first { it.device.id == "1" }
         check("Všetko vypnúť, stav fritézy neznámy (nečerstvý): preskočené", f is OffStep.Skip && (f as OffStep.Skip).reason == SafeOff.SKIP_UNKNOWN)
         check("text: preskočené: fritéza BH-AF2 (stav neznámy)", SafeOff.skippedText(steps) == "preskočené: fritéza BH-AF2 (stav neznámy)")
@@ -68,26 +68,7 @@ fun main() {
         check("fritéza bez istého Stop DP: preskočené", s2 is OffStep.Skip && (s2 as OffStep.Skip).reason == SafeOff.SKIP_NO_STOP)
         check("fritéza bez hodnôt: preskočené", SafeOff.offStep(fryer, emptyMap(), true) is OffStep.Skip)
         check("fritéza podľa modelu (BH-AF2) aj s iným názvom", SafeOff.looksLikeFryer(dev("9", "Kuchyňa", model = "BH-AF2"), emptyMap()))
-        check("starý plán z pamäte: fritéza sa vynechá", Scenes.allOffPlan(cfg, devices) { vals[it.id] ?: emptyMap() }.none { it.first.id == "1" })
-    }
-
-    // ---- Noc
-    run {
-        val scene = NightScene(offIds = setOf("1", "2"), dimIds = setOf("3"), dimPercent = 10)
-        for ((label, fv, fresh, expect) in listOf(
-            Quad("vypnutá", AF2_OFF, true, "idle"), Quad("varí", AF2_RUNNING, true, "stop"), Quad("neznámy stav", AF2_RUNNING, false, "skip"),
-        )) {
-            val vals = mapOf("1" to fv, "2" to STRIP, "3" to LIGHT_ON)
-            val steps = Scenes.nightSteps(scene, devices, { vals[it.id] ?: emptyMap() }) { fresh || it.id != "1" }
-            val f = steps.filter { it.device.id == "1" }
-            check("Noc, fritéza $label: nikdy sa nestlmuje/nezapína", f.size == 1 && noTurnOn(steps, exceptDim = setOf("3")))
-            val ok = when (expect) {
-                "idle" -> f.single() is OffStep.Idle
-                "stop" -> (f.single() as? OffStep.Send)?.cmd == mapOf<String, Any>("2" to false)
-                else -> f.single() is OffStep.Skip
-            }
-            check("Noc, fritéza $label: $expect", ok)
-        }
+        check("starý plán z pamäte: fritéza sa vynechá", AllOff.allOffPlan(cfg, devices) { vals[it.id] ?: emptyMap() }.none { it.first.id == "1" })
     }
 
     // ---- odchod (cloud)
@@ -127,7 +108,6 @@ fun main() {
         check("príchod: neznáme zariadenie bez istého vypínača sa nezapne", AutoDevices.arriveCommand(unknown, mapOf("3" to false, "7" to false)) == null)
         check("príchod: fritéza nikdy", AutoDevices.arriveCommand(fryer, AF2_OFF) == null && AutoDevices.arriveCommand(fryer, mapOf("1" to false)) == null)
         check("príchod: svetlo ako doteraz", AutoDevices.arriveCommand(light, LIGHT_OFF) == mapOf<String, Any>("20" to true))
-        check("Noc: spotrebič sa nestlmí ani keby bol vybratý", Scenes.nightSteps(NightScene(offIds = emptySet(), dimIds = setOf("5")), listOf(heater), { mapOf("1" to false) }) { true }.isEmpty())
     }
 
     // ---- overenie po odoslaní

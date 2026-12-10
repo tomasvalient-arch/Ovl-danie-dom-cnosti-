@@ -47,6 +47,34 @@ object GatewayHub {
 
     private fun prefs(c: Context) = c.getSharedPreferences("domov_gateway", Context.MODE_PRIVATE)
 
+    // podzariadenia, ktoré sa ozvali bráne, ale appka ich nepozná (Nastavenia › Miestnosti ich ponúkne ako „neznáme zariadenie“)
+    private val seenLock = Any()
+    private var seenMap: Map<String, List<SeenCid>>? = null
+
+    private fun loadSeen(c: Context): Map<String, List<SeenCid>> = seenMap ?: SeenCids.parse(prefs(c).getString("seen", null)).also { seenMap = it }
+
+    /** Cid podzariadení brány, ktoré brána hlásila a v appke nie sú (najnovšie prvé). */
+    fun seen(c: Context, gatewayDevId: String): List<SeenCid> =
+        synchronized(seenLock) { loadSeen(c)[gatewayDevId].orEmpty().sortedByDescending { it.at } }
+
+    /** Zapíše cid a hodnoty videné bránou (z hlásenia alebo zo zoznamu podzariadení). Rovnaké hodnoty sa pri každom hlásení nezapisujú. */
+    fun recordSeen(c: Context, gatewayDevId: String, found: Map<String, Map<String, Any>>, now: Long = System.currentTimeMillis()) {
+        if (found.isEmpty()) return
+        synchronized(seenLock) {
+            var map = loadSeen(c)
+            var changed = false
+            for ((cid, dps) in found) {
+                val old = map[gatewayDevId]?.find { it.cid == cid }
+                if (old != null && old.dps == Gateways.mergePush(old.dps, dps) && now - old.at < 60_000) continue
+                map = SeenCids.record(map, gatewayDevId, cid, dps, now)
+                changed = true
+            }
+            if (!changed) return
+            seenMap = map
+            prefs(c).edit().putString("seen", SeenCids.toJson(map)).apply()
+        }
+    }
+
     fun enabled(c: Context): Boolean = prefs(c).getBoolean("link", true)
 
     fun setEnabled(c: Context, on: Boolean) {
@@ -56,14 +84,14 @@ object GatewayHub {
 
     /** Appka je na popredí a na WiFi: drží spojenie s každou bránou, ktorá má v appke podzariadenia. Hlavné vlákno. */
     @Synchronized
-    fun foreground(context: Context, network: Network, devices: List<Device>) {
+    fun foreground(context: Context, network: Network, devices: List<Device>, extra: Set<String> = emptySet()) {
         handler.removeCallbacks(stopTask)
         appCtx = context.applicationContext
         if (!enabled(context)) {
             closeAll()
             return
         }
-        val targets = Gateways.linkTargets(devices).associateBy { it.devId }
+        val targets = Gateways.linkTargets(devices, extra).associateBy { it.devId }
         for (id in links.keys.toList()) if (id !in targets) close(id)
         for (g in targets.values) {
             val key = listOf(g.ip, g.localKey, g.version, network.toString()).joinToString("|")
@@ -174,8 +202,13 @@ object GatewayHub {
             // chybový kód od brány mimo potvrdenia nášho príkazu (napr. dotaz na offline podzariadenie): do denníka
             if (retcode != 0) CommandLog.addThrottled(gwId, "gw-retcode", "← brána vrátila kód $retcode (príkaz $cmd) ${text.take(120)}", 2000)
             val ctx = appCtx ?: return
-            val child = Gateways.childOf(gwId, cid) ?: return
             val dps = LocalDps.parse(text)?.takeIf { it.isNotEmpty() } ?: return
+            val child = Gateways.childOf(gwId, cid)
+            if (child == null) {
+                // neznáme podzariadenie (napr. čerstvo spárovaný senzor): zapamätať si cid a hodnoty
+                if (cid.isNotBlank() && cid != gwId) recordSeen(ctx, gwId, mapOf(cid to dps))
+                return
+            }
             watchers["$gwId|$cid"]?.forEach { it(dps) }
             val old = StateCache.load(ctx, child.id) ?: emptyMap()
             val merged = Gateways.mergePush(old, dps)

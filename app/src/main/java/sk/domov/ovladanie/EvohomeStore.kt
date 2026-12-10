@@ -101,7 +101,7 @@ data class HeatUi(
 /**
  * Kúrenie Honeywell evohome: stav, obnovovanie (najviac raz za 3 minúty) a príkazy. Všetka sieťová práca beží
  * na pozadí a každá chyba sa zobrazí ako text – nikdy nezhodí appku. Kúrenie nie je súčasťou automatiky
- * príchod/odchod, Všetko vypnúť ani Noc (tie pracujú len so zoznamom Tuya zariadení).
+ * príchod/odchod ani Všetko vypnúť (tie pracujú len so zoznamom Tuya zariadení).
  */
 class HeatController(context: Context, private val scope: CoroutineScope) {
     private val app = context.applicationContext

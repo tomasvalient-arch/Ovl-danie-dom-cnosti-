@@ -157,6 +157,7 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
                 onBack = { popPage() },
                 onGuide = { pushPage("guide") },
             )
+            ScenePage.LIST -> ScenesScreen(vm = vm, onBack = { popPage() }, onPage = { pushPage(it) })
             "guide" -> CloudGuideScreen(
                 onBack = { popPage() },
                 onEnterKeys = {
@@ -190,15 +191,14 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
             "pc-add-qr" -> PcAddScreen(onBack = { popPage() }, autoScan = true)
             "share" -> ShareAppScreen(vm = vm, onBack = { popPage() })
             "join" -> JoinHouseholdScreen(vm = vm, onBack = { popPage() })
-            "night" -> NightSceneScreen(vm = vm, onBack = { popPage() })
-            "scenes" -> ScenesScreen(vm = vm, onBack = { popPage() }, onEdit = { pushPage("scene:$it") })
-            "nightdim" -> NightDimScreen(vm = vm, onBack = { popPage() }, onEdit = { pushPage("nightdim:$it") })
             "shopping" -> ShoppingScreen(onBack = { popPage() })
             "shopping-mine" -> ShoppingScreen(onBack = { popPage() }, initialView = ShopView.MINE)
             "shopping-shared" -> ShoppingScreen(onBack = { popPage() }, initialView = ShopView.SHARED)
             "events" -> CalendarScreen(onBack = { popPage() })
             "events-add" -> CalendarScreen(onBack = { popPage() }, startAdd = true)
             "meals" -> MealsScreen(onBack = { popPage() })
+            "reminders" -> RemindersScreen(onBack = { popPage() })
+            "reminders-add" -> RemindersScreen(onBack = { popPage() }, startAdd = true)
             "meals-pantry" -> MealsScreen(onBack = { popPage() }, startPantry = true)
             "backup" -> BackupScreen(onBack = { popPage() })
             "vault" -> VaultScreen(onBack = { popPage() })
@@ -252,7 +252,24 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
             "heat" -> HeatScreen(vm = vm, zoneId = null, onBack = { popPage() }, onAccount = { pushPage("heat-login") })
             else -> {
                 val setId = SettingsPage.deviceSettingsId(pages.last())
+                val scene = ScenePage.parse(pages.last())
+                val addRoute = pages.last() == AddPage.ROUTE || pages.last().startsWith(AddPage.ROUTE + ":")
                 when {
+                    addRoute -> AddDeviceScreen(
+                        vm = vm,
+                        gatewayDevId = AddPage.gatewayOf(pages.last()),
+                        wifiOn = wifiOn,
+                        onBack = { popPage() },
+                        onScan = { showScan = true; vm.startScan() },
+                        onSync = { if (cloud == null) pushPage("cloud") else { showSync = true; vm.startSync() } },
+                        onImport = { showImport = true },
+                        onManual = { showAdd = true },
+                        onCloud = { pushPage("cloud") },
+                    )
+                    scene != null && scene.first == "scene-room" && scene.second.size == 1 ->
+                        SceneRoomScreen(vm = vm, roomId = scene.second[0], onBack = { popPage() }, onPage = { pushPage(it) })
+                    scene != null && scene.first == "scene-trigger" && scene.second.size == 2 ->
+                        SceneDeviceScreen(vm = vm, roomId = scene.second[0], devId = scene.second[1], onBack = { popPage() }, onPage = { pushPage(it) })
                     setId != null -> {
                         DeviceSettingsScreen(
                             vm = vm,
@@ -264,8 +281,6 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
                             },
                         )
                     }
-                    pages.last().startsWith("scene:") -> SceneEditScreen(vm = vm, sceneId = pages.last().removePrefix("scene:"), onBack = { popPage() })
-                    pages.last().startsWith("nightdim:") -> NightDimEditScreen(vm = vm, ruleId = pages.last().removePrefix("nightdim:"), onBack = { popPage() })
                     pages.last().startsWith("heat:") -> HeatScreen(vm = vm, zoneId = pages.last().removePrefix("heat:"), onBack = { popPage() }, onAccount = { pushPage("heat-login") })
                     else -> HelpScreen(onBack = { popPage() })
                 }
@@ -282,6 +297,7 @@ fun HomeScreen(vm: HomeViewModel, openPage: String? = null, onPageOpened: () -> 
             vm = vm,
             onBack = { closeDevice() },
             onSettings = { pushPage(SettingsPage.deviceSettings(open.id)) },
+            onRooms = { closeDevice(); pushPage(ScenePage.LIST) },
         )
         }
     } else {
@@ -484,7 +500,7 @@ internal fun deviceValues(d: Device, states: Map<String, DeviceState>, known: Ma
 internal fun zigbeeStatusText(device: Device, values: Map<String, Any>): String? {
     if (Gateways.isGateway(device)) {
         val n = Gateways.childCount(device)
-        return "Brána · " + if (n == 0) "žiadne zariadenia v appke" else Scenes.devicesText(n)
+        return "Brána · " + if (n == 0) "žiadne zariadenia v appke" else devicesText(n)
     }
     return Sensors.read(device, values)?.let { Sensors.summary(it) }
 }

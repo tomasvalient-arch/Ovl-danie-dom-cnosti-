@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -118,7 +119,14 @@ private fun EventSoonLine(e: EventItem, today: LocalDate) {
  * a dnešné / blížiace sa udalosti domácnosti s popiskom Dnes / Zajtra / dátum.
  */
 @Composable
-internal fun TodayRow(events: List<EventItem>, onClick: () -> Unit, tick: Int = 0, onAdd: (() -> Unit)? = null) {
+internal fun TodayRow(
+    events: List<EventItem>,
+    onClick: () -> Unit,
+    tick: Int = 0,
+    onAdd: (() -> Unit)? = null,
+    reminders: List<Reminder> = emptyList(),
+    onReminders: (() -> Unit)? = null,
+) {
     val scheme = MaterialTheme.colorScheme
     var today by remember { mutableStateOf(LocalDate.now()) }
     LaunchedEffect(tick) { today = LocalDate.now() }
@@ -129,7 +137,12 @@ internal fun TodayRow(events: List<EventItem>, onClick: () -> Unit, tick: Int = 
     val shownMeniny = Events.expand(events).filter { it.isMeniny && Events.happensOn(it, today) }
         .map { Events.displayName(it).lowercase() }.toSet()
     val genericToday = todayNames.filter { it.lowercase() !in shownMeniny }
-    val slim = soon.isEmpty() && genericToday.isEmpty() && tomorrowNames.isEmpty()
+    // 1.74.0: pripomienky s termínom dnes (alebo zmeškané) pre tento telefón
+    val context = LocalContext.current
+    val selfId = remember { HouseholdStore.phoneId(context) }
+    // len moje úlohy (nie tie, ktoré som zadal(a) iným): dnešné a zmeškané, potom bez termínu – rovnaké pravidlo ako widget Dnes
+    val todayReminders = Reminders.dnesTasks(reminders, selfId, today).take(3)
+    val slim = soon.isEmpty() && genericToday.isEmpty() && tomorrowNames.isEmpty() && todayReminders.isEmpty()
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
@@ -192,6 +205,15 @@ internal fun TodayRow(events: List<EventItem>, onClick: () -> Unit, tick: Int = 
             soon.forEach { e ->
                 HorizontalDivider(color = scheme.surfaceVariant)
                 EventSoonLine(e, today)
+            }
+            if (todayReminders.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                todayReminders.forEach { r ->
+                    HorizontalDivider(color = scheme.surfaceVariant)
+                    Box(Modifier.then(if (onReminders != null) Modifier.clickable(onClick = onReminders) else Modifier)) {
+                        ReminderShortLine(r, now)
+                    }
+                }
             }
         }
     }

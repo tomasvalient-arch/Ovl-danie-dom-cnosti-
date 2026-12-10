@@ -469,7 +469,7 @@ object LightChannels {
     /** Prepnutie Biela / Farba v rámci kanála (len kanál s režimom). */
     fun mode(ch: LightChannel, colour: Boolean): Map<String, Any> = ch.modeDp?.let { mapOf(it to if (colour) "colour" else "white") } ?: emptyMap()
 
-    /** Vypne všetky kanály (Všetko vypnúť, odchod, Noc). */
+    /** Vypne všetky kanály (Všetko vypnúť, odchod). */
     fun allOff(ml: MultiLight, values: Map<String, Any>): Map<String, Any> {
         if (ml.backend == LightBackend.MIX) return mapOf((ml.powerDp ?: return mixCommand(ml, values) { m, _ -> m.copy(flags = MIX_BASE) }) to false)
         return ml.channels.mapNotNull { it.switchDp }.associateWith { false }
@@ -483,22 +483,6 @@ object LightChannels {
         }
         val targets = if (ml.arriveAll) ml.channels else listOf(ml.main)
         return targets.mapNotNull { it.switchDp }.associateWith { true }
-    }
-
-    /** Noc: hlavné svetlo zapnuté, teplá biela s jasom [percent] %, ostatné kanály vypnuté. */
-    fun dim(ml: MultiLight, values: Map<String, Any>, percent: Int): Map<String, Any> {
-        val p = percent.coerceIn(1, 100)
-        if (ml.backend == LightBackend.MIX) {
-            return mixCommand(ml, values) { m, _ -> m.copy(flags = MIX_BASE or MIX_WHITE, wb = Bright.raw(p, 10, 1000), wc = 0) }
-        }
-        val main = ml.main
-        return LinkedHashMap<String, Any>().apply {
-            ml.channels.filter { !it.main }.forEach { c -> c.switchDp?.let { put(it, false) } }
-            main.switchDp?.let { put(it, true) }
-            main.modeDp?.let { put(it, "white") }
-            main.brightDp?.let { put(it, Bright.raw(p, main.brightMin, main.brightMax)) }
-            main.tempDp?.let { put(it, 0) }
-        }
     }
 
     /**

@@ -1,7 +1,7 @@
 package sk.domov.ovladanie
 
 /**
- * Bezpečné hromadné vypínanie (Všetko vypnúť, odchod, Noc, test odchodu).
+ * Bezpečné hromadné vypínanie (Všetko vypnúť, odchod, test odchodu).
  *
  * Pravidlá (od 1.9.3, po chybe, keď „Všetko vypnúť“ spustilo fritézu BH-AF2):
  * - hromadná akcia nikdy nepošle príkaz, ktorý by mohol fritézu, ohrievač alebo neznáme zariadenie zapnúť,
@@ -81,9 +81,9 @@ object SafeOff {
                 else -> OffStep.Skip(d, SKIP_UNKNOWN)
             }
         }
-        val cmd = Scenes.offCommand(d, values) ?: return OffStep.Idle(d)
+        val cmd = AllOff.offCommand(d, values) ?: return OffStep.Idle(d)
         // hodnoty, ktoré už zariadenie má, sa neposielajú (zápis rovnakej hodnoty nie je potrebný)
-        val needed = if (fresh) cmd.filter { (k, v) -> !Scenes.sameValue(values[k], v) } else cmd
+        val needed = if (fresh) cmd.filter { (k, v) -> !sameValue(values[k], v) } else cmd
         return if (needed.isEmpty()) OffStep.Idle(d) else OffStep.Send(d, needed)
     }
 
@@ -132,7 +132,7 @@ object SafeOff {
             val opts = AutoDevices.offCommands(d, values)
             if (fresh && opts.isNotEmpty()) {
                 // vypínače, ktoré cloud hlási ako vypnuté, netreba posielať
-                val dps = Scenes.offCommand(d, values)
+                val dps = AllOff.offCommand(d, values)
                 if (dps != null && dps.all { (k, _) -> values[k] == false }) return CloudOffPlan(emptyList(), null)
             }
             return if (opts.isEmpty()) CloudOffPlan(emptyList(), SKIP_NO_SWITCH) else CloudOffPlan(opts, null)

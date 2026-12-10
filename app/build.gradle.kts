@@ -12,8 +12,8 @@ android {
         applicationId = "sk.domov.ovladanie"
         minSdk = 26
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.71.0"
+        versionCode = 130
+        versionName = "1.84.0"
     }
 
     // Pevný ladiaci kľúč: každý build má rovnaký podpis, takže sa nová verzia dá nainštalovať
@@ -24,6 +24,11 @@ android {
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+            // 1.71.1: všetky schémy podpisu (v1 JAR + v2 + v3) – niektoré kontroly bezpečnosti (Xiaomi/POCO) chcú aj v1/v3.
+            // AGP pri minSdk 26 v1 aj tak vynechá, preto sa hotové APK ešte prepodpíše cez tools/sign-release.sh.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 

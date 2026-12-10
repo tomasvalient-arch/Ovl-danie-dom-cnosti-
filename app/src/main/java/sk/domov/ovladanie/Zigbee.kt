@@ -65,9 +65,9 @@ object Gateways {
         return Route(gw.ip, gw.devId, gw.localKey, gw.version, d.cid)
     }
 
-    /** Brány, s ktorými sa oplatí držať trvalé spojenie: majú v appke podzariadenia, IP adresu a local key. */
-    fun linkTargets(devices: List<Device>): List<Device> {
-        val withChildren = devices.filter { it.isSub }.map { it.gatewayId }.toSet()
+    /** Brány, s ktorými sa oplatí držať trvalé spojenie: majú v appke podzariadenia (alebo sú v [extra], napr. v miestnosti), IP adresu a local key. */
+    fun linkTargets(devices: List<Device>, extra: Set<String> = emptySet()): List<Device> {
+        val withChildren = devices.filter { it.isSub }.map { it.gatewayId }.toSet() + extra
         return devices.filter { !it.isSub && it.devId in withChildren && it.ip.isNotBlank() && it.localKey.length == 16 }
     }
 
@@ -115,7 +115,7 @@ object Gateways {
         if (offKnown.isNotEmpty()) lines += "Offline (vybité, mimo dosahu alebo spí): " + offKnown.joinToString(", ")
         val missing = list.all.filter { it !in known }
         if (missing.isNotEmpty()) lines += "V appke chýba ${missing.size}: " + missing.joinToString(", ") { TechInfo.maskId(it) } +
-            ". Pridaj ich cez Nastavenia → Synchronizovať s Tuya cloudom."
+            ". Pridaj ich v Nastavenia › Miestnosti (miestnosť › + Pridať zariadenie › Nové zariadenia z brány)."
         val gone = known.keys.filter { it !in list.all }
         if (gone.isNotEmpty()) lines += "Brána nepozná: " + gone.mapNotNull { known[it]?.name }.joinToString(", ") + " (odpárované alebo iné cid)."
         return lines.joinToString("\n")
@@ -193,6 +193,7 @@ object Sensors {
         "co_state" to SensorKind.CO,
         "pir" to SensorKind.MOTION,
         "presence_state" to SensorKind.MOTION,
+        "human_motion_state" to SensorKind.MOTION,
         "va_temperature" to SensorKind.CLIMATE,
         "va_humidity" to SensorKind.CLIMATE,
         "switch_mode1" to SensorKind.BUTTON,
@@ -204,9 +205,14 @@ object Sensors {
         SensorKind.SMOKE to "1", SensorKind.GAS to "1", SensorKind.CO to "1",
     )
 
+    /** Hodnoty senzora pohybu / prítomnosti, pri ktorých niekto je (small_move = malý pohyb, peaceful = sedí v pokoji). */
+    private val MOTION_ALARM = setOf("pir", "presence", "motion", "move", "small_move", "large_move", "peaceful")
+    private val MOTION_STATES = MOTION_ALARM + "none"
+    private val MOTION_TITLES = mapOf("small_move" to "Malý pohyb", "large_move" to "Veľký pohyb", "peaceful" to "Niekto je (v pokoji)", "presence" to "Prítomnosť")
+
     private val MAIN_CODES = mapOf(
         SensorKind.DOOR to listOf("doorcontact_state"),
-        SensorKind.MOTION to listOf("pir", "presence_state"),
+        SensorKind.MOTION to listOf("pir", "presence_state", "human_motion_state"),
         SensorKind.LEAK to listOf("watersensor_state"),
         SensorKind.SMOKE to listOf("smoke_sensor_status", "smoke_sensor_state"),
         SensorKind.GAS to listOf("gas_sensor_status", "gas_sensor_state"),
@@ -305,13 +311,16 @@ object Sensors {
                 }
             }
             SensorKind.MOTION -> {
-                val dp = dpOf(d, *MAIN_CODES.getValue(kind).toTypedArray()) ?: DEFAULT_MAIN_DP[kind]
+                // kód z popisu; inak DP, ktorého hodnota vyzerá ako pohyb (napr. 101 = small_move); inak bežné číslo
+                val dp = dpOf(d, *MAIN_CODES.getValue(kind).toTypedArray())
+                    ?: values.entries.firstOrNull { (it.value as? String)?.trim()?.lowercase(Locale.ROOT) in MOTION_STATES }?.key
+                    ?: DEFAULT_MAIN_DP[kind]
                 val v = dp?.let { values[it] }
                 if (v != null) {
-                    // pir: „pir“ = pohyb, „none“ = bez pohybu; presence_state: „presence“ / „none“
+                    // pir: „pir“ = pohyb, „none“ = bez pohybu; presence_state: presence / small_move / large_move / peaceful / none
                     val s = (v as? String)?.trim()?.lowercase(Locale.ROOT)
-                    alarm = if (s != null) s == "pir" || s == "presence" || s == "motion" || s == "1" || s == "true" else isAlarmValue(v)
-                    title = if (alarm) "Pohyb" else "Bez pohybu"
+                    alarm = if (s != null) s in MOTION_ALARM || s == "1" || s == "true" else isAlarmValue(v)
+                    title = if (alarm) MOTION_TITLES[s] ?: "Pohyb" else "Bez pohybu"
                 }
             }
             SensorKind.CLIMATE -> {
@@ -392,7 +401,7 @@ data class RadarReading(
  * Samostatný senzor prítomnosti (kategória hps, bez vypínača) rieši [Sensors].
  */
 object Radar {
-    val PRESENCE = listOf("presence_state", "human_presence", "presence", "pir_state", "occupancy")
+    val PRESENCE = listOf("presence_state", "human_motion_state", "human_presence", "presence", "pir_state", "occupancy")
     val SENSITIVITY = listOf("sensitivity", "radar_sensitivity", "presence_sensitivity", "motion_sensitivity", "sensitivity_value")
     val FAR = listOf("far_detection", "detection_distance", "radar_range", "maximum_range", "detect_range", "distance_max")
     val NEAR = listOf("near_detection", "minimum_range", "distance_min")
@@ -407,7 +416,7 @@ object Radar {
         is Boolean -> v
         is Number -> v.toInt() != 0
         is String -> when (v.trim().lowercase(Locale.ROOT)) {
-            "presence", "present", "people", "motion", "move", "pir", "1", "true", "occupied", "someone" -> true
+            "presence", "present", "people", "motion", "move", "pir", "1", "true", "occupied", "someone", "small_move", "large_move", "peaceful" -> true
             "none", "nobody", "no_one", "unoccupied", "0", "false", "empty" -> false
             else -> null
         }

@@ -7,6 +7,6 @@
     <string name="shop_widget_large_label">Domov – Nákup (zoznam)</string>
     <string name="shop_widget_large_description">Celý nákupný zoznam 4×3: ťuknutím odškrtneš, + pridá, Vymazať kúpené.</string>
     <string name="dnes_widget_label">Domov – Dnes</string>
-    <string name="dnes_widget_description">Dnešný program, počet položiek v nákupe a rýchle pridanie udalosti.</string>
+    <string name="dnes_widget_description">Dnešný program, moje úlohy z Pripomienok, počet položiek v nákupe a rýchle pridanie udalosti.</string>
 </resources>
 

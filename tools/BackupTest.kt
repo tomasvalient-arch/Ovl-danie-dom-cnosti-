@@ -61,6 +61,7 @@ fun phone(): MemSink = MemSink().apply {
         )).toString(),
         "devices_backup" to "nezálohuje sa",
     )
+    // zvyšky zrušených scén a nočného jasu (do 1.71.0): v 1.72.0 sa už nezálohujú ani nezlučujú
     files["domov_scenes"] = hashMapOf(
         "night" to JSONObject().put("offIds", JSONArray(listOf("b", "c"))).put("dimIds", JSONArray(listOf("a"))).put("dimPercent", 7).toString(),
         // vlastné scény (1.70.0): jedna scéna so svetlom a ohrievačovou zásuvkou
@@ -74,6 +75,9 @@ fun phone(): MemSink = MemSink().apply {
             JSONObject().put("dev", "c").put("tuya", "devc").put("part", ""),
         ))))).toString(),
     )
+    // Scény v bráne (1.73.0): nastavenie sa zálohuje, ID pravidiel v cloude nie
+    files["domov_gwscenes"] = hashMapOf("rooms" to GatewayScenes.toJson(listOf(SceneRoom(id = "R1", name = "Obývačka", devices = listOf("gw1", "gw2")))))
+    files["domov_gwscenes_ids"] = hashMapOf("refs" to "{\"L1:r1:m0\":{\"id\":\"cloud-1\"}}", "space" to "sp1")
     files["domov_presence"] = hashMapOf(
         "config" to JSONObject().put("enabled", true).put("home", JSONObject().put("gateway", "192.168.1.1").put("subnet", "192.168.1.0/24"))
             .put("arrive", JSONArray(listOf("a"))).put("depart", JSONArray(listOf("a", "c"))).put("delay", 5).put("onlyDark", true).put("darkMode", "SUN").toString(),
@@ -109,26 +113,37 @@ fun main() {
     val fresh = MemSink()
     BackupApplier(File(tmp, "fresh"), fresh, TestSealer).restore(opened, RestoreMode.REPLACE)
     val expected = phone().apply {
-        files["domov"]!!.remove("devices_backup"); files.remove("domov_cache")
+        files["domov"]!!.remove("devices_backup"); files.remove("domov_cache"); files.remove("domov_scenes"); files.remove("domov_gwscenes_ids")
         files["domov_presence"]!!.keys.retainAll(setOf("config")); files["domov_fryer"]!!.keys.retainAll(setOf("set_b")); files["domov_weather"]!!.keys.retainAll(setOf("settings")); files["domov_moon"]!!.keys.retainAll(setOf("visible"))
         cloud = null; evo = null
     }
-    check("tam a späť: zariadenia (kľúče, popis hodnôt, zdroje svetla, názvy, skryté, skupiny, poradie), Noc, automatika, domácnosť, fritéza, režimy, widgety, UI (String/Boolean/Long/Int/Float/Set)",
+    check("tam a späť: zariadenia (kľúče, popis hodnôt, zdroje svetla, názvy, skryté, skupiny, poradie), automatika, domácnosť, fritéza, režimy, widgety, UI (String/Boolean/Long/Int/Float/Set)",
         fresh.dump() == expected.dump())
+    // 1.77.0: staršia záloha (skupiny zariadení + brány a scény miestnosti) sa po obnove zosúladí na členstvo v miestnostiach
+    val restored0 = DeviceList.parseStored(fresh.files["domov"]!!["devices"] as String)
+    val (restoredRooms, restoredDevices) = Rooms.migrate(GatewayScenes.fromJson(fresh.files["domov_gwscenes"]!!["rooms"] as String), restored0)
+    check("miestnosti po obnove: skupiny → členovia, brány → členovia, ďalšie skupiny sa stanú miestnosťami",
+        restoredRooms.map { it.name } == listOf("Obývačka", "Kuchyňa", "Kúpeľňa") && restoredRooms[0].devices.take(2) == listOf("gw1", "gw2") &&
+            Rooms.members(restoredRooms[0], restoredDevices).any { it.name == "Obývačka svetlo" } && Rooms.members(restoredRooms[1], restoredDevices).map { it.name } == listOf("fritéza BH-AF2") &&
+            restoredDevices.none { it.group == "Obývačka" || it.group == "Kuchyňa" } && Rooms.migrate(restoredRooms, restoredDevices) == (restoredRooms to restoredDevices))
     check("dočasné údaje sa nezálohujú (stav, história, cache, poistky)", fresh.files["domov_presence"]!!.keys == setOf("config") && "domov_cache" !in fresh.files)
     val s = Backup.summary(opened)
     check("zhrnutie: 3 zariadenia, 3 skupiny, príchod 1, odchod 2", s.devices == 3 && s.groups == 3 && s.arrive == 1 && s.depart == 2 && s.presenceOn)
     check("zhrnutie: text", s.lines().first() == "3 zariadenia, 3 skupiny" && s.lines().any { it == "Domácnosť: kľúč domácnosti, 1 ďalší telefón" } &&
         s.lines().last() == "Prihlasovacie údaje: nie sú v zálohe")
 
-    check("zhrnutie: vlastné scény (1.70.0)", s.scenes == 1 && s.lines().contains("Vlastné scény: 1"))
-    check("zhrnutie: nočný jas (1.71.0)", s.dimRules == 1 && s.lines().contains("Nočný jas: 1 pravidlo"))
-    check("poškodený zoznam pravidiel nočného jasu sa pri otvorení odmietne", fails<BackupException> {
-        Backup.validate(opened.copy(prefs = opened.prefs + ("domov_scenes" to mapOf("dim" to "nie je json"))))
-    } != null)
-    check("poškodený zoznam scén sa pri otvorení odmietne", fails<BackupException> {
-        Backup.validate(opened.copy(prefs = opened.prefs + ("domov_scenes" to mapOf("list" to "nie je json"))))
-    } != null)
+    check("scény v bráne: nastavenie v zálohe, ID pravidiel nie (1.73.0)", opened.prefs["domov_gwscenes"]?.get("rooms") != null && "domov_gwscenes_ids" !in opened.prefs &&
+        "domov_gwscenes_ids" !in fresh.files && GatewayScenes.fromJson(fresh.files["domov_gwscenes"]!!["rooms"] as String).single().let { it.devices == listOf("gw1", "gw2") })
+    check("zhrnutie: miestnosti a zariadenia v nich (bez pravidiel)", s.sceneRooms == 1 && s.sceneDevices == 2 && s.lines().any { it == "Miestnosti: 1 miestnosť, 2 zariadenia v miestnostiach" })
+    check("pokazené scény v zálohe: obnoviť sa nedá", fails<BackupException> { Backup.validate(opened.copy(prefs = opened.prefs + ("domov_gwscenes" to mapOf("rooms" to "{xx")))) }?.kind == BackupException.Kind.INVALID)
+    check("zhrnutie už nemá Noc, scény ani nočný jas", s.lines().none { it.startsWith("Scéna Noc") || it.startsWith("Vlastné scény") || it.startsWith("Nočný jas") })
+    check("scény a nočný jas sa nezálohujú (1.72.0)", "domov_scenes" !in opened.prefs && "domov_scenes" !in fresh.files && "domov_scenes" !in BackupSpec.files)
+    // záloha z 1.70 / 1.71 so scénami, Nocou a nočným jasom (aj pokazenými): otvorí sa, obnoví sa, scény sa ignorujú
+    val oldBackup = BackupPayload.open(BackupPayload.seal(opened.copy(prefs = opened.prefs + ("domov_scenes" to phone().files["domov_scenes"]!!.toMap() + mapOf("dim" to "nie je json", "list" to "{xx"))), pw), pw)
+    check("stará záloha so scénami sa otvorí a scény sa ignorujú", "domov_scenes" !in oldBackup.prefs && oldBackup.devices.length() == 3)
+    val oldFresh = MemSink()
+    BackupApplier(File(tmp, "old-fresh"), oldFresh, TestSealer).restore(oldBackup, RestoreMode.REPLACE)
+    check("obnovenie starej zálohy: zariadenia sú, scény sa nezapísali", "domov_scenes" !in oldFresh.files && oldFresh.files["domov"] != null)
 
     // ---- s prihlasovacími údajmi
     val withSecrets = BackupPayload.open(BackupPayload.seal(BackupApplier(File(tmp, "s2"), phone(), TestSealer).snapshot(true, "1.11", 17), pw), pw)
@@ -216,22 +231,9 @@ fun main() {
     check("zlúčenie: domácnosť – ID a kľúč telefónu ostanú, doplní sa meno a členovia",
         m1.files["domov_household"]!!["id"] == "phone-NEW" && m1.files["domov_household"]!!["key"] == "HHKEY-NEW" && m1.files["domov_household"]!!["name"] == "Tomáš")
     check("zlúčenie: nastavenia fritézy pre pridanú fritézu", m1.files["domov_fryer"]!!["set_b"] != null)
-    check("zlúčenie: Noc chýbala -> zo zálohy, ID ohrievača preložené", JSONObject(m1.files["domov_scenes"]!!["night"] as String).getJSONArray("offIds").toString() == "[\"b\",\"x9\"]")
-    val mergedScenes = JSONArray(m1.files["domov_scenes"]!!["list"] as String)
-    check("zlúčenie: vlastná scéna zo zálohy pridaná, zariadenie ohrievača preložené na ID v telefóne",
-        mergedScenes.length() == 1 && mergedScenes.getJSONObject(0).getString("name") == "Film" &&
-            mergedScenes.getJSONObject(0).getJSONArray("items").let { it.getJSONObject(0).getString("dev") == "a" && it.getJSONObject(1).getString("dev") == "x9" })
-    val mergedDim = JSONArray(m1.files["domov_scenes"]!!["dim"] as String)
-    check("zlúčenie: pravidlo nočného jasu zo zálohy pridané, zariadenie ohrievača preložené na ID v telefóne",
-        mergedDim.length() == 1 && mergedDim.getJSONObject(0).getInt("pct") == 10 &&
-            mergedDim.getJSONObject(0).getJSONArray("targets").let { it.getJSONObject(0).getString("dev") == "a" && it.getJSONObject(1).getString("dev") == "x9" })
-    val m4 = MemSink().apply {
-        files.putAll(cur.files.mapValues { HashMap(it.value) })
-        files["domov_scenes"] = hashMapOf("list" to JSONArray(listOf(JSONObject().put("id", "moja").put("name", "Moja").put("items", JSONArray()), JSONObject().put("id", "sc1").put("name", "Film upravený").put("items", JSONArray()))).toString())
-    }
-    BackupApplier(File(tmp, "m4"), m4, TestSealer).restore(withSecrets, RestoreMode.MERGE)
-    val m4list = JSONArray(m4.files["domov_scenes"]!!["list"] as String)
-    check("zlúčenie: scény v telefóne ostanú, rovnaké ID sa neprepíše ani nezdvojí", m4list.length() == 2 && m4list.getJSONObject(0).getString("name") == "Moja" && m4list.getJSONObject(1).getString("name") == "Film upravený")
+    val mRooms = GatewayScenes.fromJson(m1.files["domov_gwscenes"]?.get("rooms") as? String)
+    check("zlúčenie: scény v bráne sa doplnia zo zálohy, ID pravidiel nie", mRooms.singleOrNull()?.name == "Obývačka" && "domov_gwscenes_ids" !in m1.files)
+    check("zlúčenie: scény ani nočný jas sa nepridajú", "domov_scenes" !in m1.files || m1.files["domov_scenes"] == cur.files["domov_scenes"])
     check("zlúčenie: vlastný Tuya cloud ostane, Honeywell doplnený", m1.cloud?.optString("id") == "moje" && m1.evo?.optString("email") == "t@example.sk")
     val m2 = MemSink().apply { files.putAll(cur.files.mapValues { HashMap(it.value) }) }
     BackupApplier(File(tmp, "m2"), m2, TestSealer).restore(withSecrets, RestoreMode.MERGE, mapOf("a" to true))

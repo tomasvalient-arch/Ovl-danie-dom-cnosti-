@@ -365,7 +365,7 @@ internal fun PresenceGuardScreen(vm: HomeViewModel, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val edit = rememberPresenceEdit(vm)
     val guardable = edit.devices.filter { AutoDevices.countdownDp(it, edit.values(it)) != null }
-    SettingsSubPage("Poistka bez cloudu", onBack, subtitle = if (edit.cfg.guardEnabled) "Zapnutá · ${Scenes.devicesText(edit.cfg.guardIds.size)}" else "Vypnutá · nepovinné") {
+    SettingsSubPage("Poistka bez cloudu", onBack, subtitle = if (edit.cfg.guardEnabled) "Zapnutá · ${devicesText(edit.cfg.guardIds.size)}" else "Vypnutá · nepovinné") {
         Hint(
             "Kým si doma, appka zapnutým zariadeniam každých ${edit.cfg.guardRefreshMin} min nastaví odpočet " +
                 "${edit.cfg.guardSeconds / 60} min. Keď odídeš, odpočet už nikto neobnoví a zariadenie sa samo vypne – aj bez cloudu " +

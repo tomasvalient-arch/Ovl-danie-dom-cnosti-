@@ -881,6 +881,8 @@ class PresenceService : Service() {
         }
         when (action) {
             PresenceAction.ARRIVE -> {
+                // pripomienky „keď niekto príde domov“ (od 1.74.0): príchod tohto telefónu
+                runCatching { RemindersAlarm.onArrival(ctx, null) }
                 val cfg = PresenceStore.config(ctx)
                 // počkať na odpovede ostatných telefónov; počítajú sa len správy prijaté po návrate
                 if (houseNet != null) delay(4000)
@@ -912,10 +914,6 @@ class PresenceService : Service() {
                 }
             }
             null -> {}
-        }
-        // nočný jas: po príchode domov sa dobehne zmena jasu a svetlá, ktoré automatika príchodu zapla naplno, sa v noci stlmia
-        if (e is PresenceEvent.HomeSeen && before.state != PresenceState.HOME && now.state == PresenceState.HOME) {
-            runCatching { if (action == PresenceAction.ARRIVE) NightDimAlarm.afterArrival(ctx) else NightDimAlarm.check(ctx) }
         }
         updateNotification()
     }
@@ -1293,10 +1291,10 @@ class PresenceReceiver : BroadcastReceiver() {
                 ChatEngine.request(context)
                 runCatching { HouseSyncEngine.startListening(context) }
                 EventReminders.check(context)
+                runCatching { RemindersAlarm.check(context) }
                 runCatching { MealPromptAlarm.schedule(context) }
-                // nočný jas: budík sa nastaví hneď, zmena jasu, ktorá sa počas vypnutia nestihla, sa dobehne na pozadí
-                runCatching { NightDimAlarm.schedule(context) }
-                runCatching { NightDimAlarm.check(context) }
+                // zrušené funkcie (nočný jas, scény): zmaže zvyšky a zruší budík, ktorý mohol ostať z predošlej verzie
+                runCatching { LegacyCleanup.run(context) }
                 // ranný prehľad: nastaviť budík a poslať, ak telefón bol ráno vypnutý (len keď je zapnutý)
                 val pending = goAsync()
                 MorningBriefAlarm.check(context) { Bg.afterWidgets { pending.finish() } }

@@ -287,7 +287,7 @@ internal fun HeatLoginScreen(vm: HomeViewModel, onBack: () -> Unit, onDone: () -
     }
 
     PageScaffold("Kúrenie Honeywell", onBack, subtitle = "Nepovinné · cez internet, aj mimo domu") {
-        InfoHint("Domov ukáže teplotu v zónach a nastaví kúrenie cez ten istý cloud ako appka Honeywell Home (brána RFG100). Údaje sú zašifrované len v tomto telefóne a nikdy nie sú v exporte. Stav sa obnovuje najviac raz za 3 minúty. Kúrenie sa nikdy nemení automaticky (príchod, odchod, Všetko vypnúť ani Noc naň nesiahajú).")
+        InfoHint("Domov ukáže teplotu v zónach a nastaví kúrenie cez ten istý cloud ako appka Honeywell Home (brána RFG100). Údaje sú zašifrované len v tomto telefóne a nikdy nie sú v exporte. Stav sa obnovuje najviac raz za 3 minúty. Kúrenie sa nikdy nemení automaticky (príchod, odchod ani Všetko vypnúť naň nesiahajú).")
         if (heat.configured) {
             DomovCard {
                 Text("Prihlásený ako ${heat.email}", style = MaterialTheme.typography.titleSmall)

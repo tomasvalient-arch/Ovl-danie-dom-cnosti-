@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -69,6 +70,7 @@ fun DeviceScreen(
     vm: HomeViewModel,
     onBack: () -> Unit,
     onSettings: () -> Unit,
+    onRooms: () -> Unit = {},
 ) {
 
     // Kým je detail otvorený a appka na obrazovke, stav sa každých 12 s obnoví (uvidíš zmeny z Tuya appky aj z tlačidla
@@ -163,7 +165,7 @@ fun DeviceScreen(
             when (state) {
                 is DeviceState.Loading -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 is DeviceState.Error -> ErrorBox(message = state.message, onRetry = { vm.refresh(device) })
-                is DeviceState.Online -> DeviceContent(device, state.values, wifiOn, vm, onSettings)
+                is DeviceState.Online -> DeviceContent(device, state.values, wifiOn, vm, onSettings, onRooms)
             }
         }
     }
@@ -243,19 +245,19 @@ private fun ErrorBox(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun DeviceContent(device: Device, values: Map<String, Any>, wifiOn: Boolean, vm: HomeViewModel, onSettings: () -> Unit) {
+private fun DeviceContent(device: Device, values: Map<String, Any>, wifiOn: Boolean, vm: HomeViewModel, onSettings: () -> Unit, onRooms: () -> Unit) {
     // plynulé posuvníky: priebežné príkazy počas ťahania (nebezpečné príkazy s potvrdením len po pustení)
     val live: (Map<String, Any>) -> Unit = { cmd ->
         val template = Templates.detect(values, device.schema, device.category)
         if (wifiOn && Templates.confirmation(template, powerDpOf(device, values), cmd) == null) vm.liveValues(device, cmd)
     }
     CompositionLocalProvider(LocalLiveCommand provides live) {
-        DeviceContentInner(device, values, wifiOn, vm, onSettings)
+        DeviceContentInner(device, values, wifiOn, vm, onSettings, onRooms)
     }
 }
 
 @Composable
-private fun DeviceContentInner(device: Device, values: Map<String, Any>, wifiOn: Boolean, vm: HomeViewModel, onSettings: () -> Unit) {
+private fun DeviceContentInner(device: Device, values: Map<String, Any>, wifiOn: Boolean, vm: HomeViewModel, onSettings: () -> Unit, onRooms: () -> Unit) {
     val power = powerDpOf(device, values)
     val on = power != null && values[power] == true
     // svetlo s viacerými zdrojmi (hlavné + podhľad) má prednosť pred obyčajným svetlom
@@ -281,7 +283,7 @@ private fun DeviceContentInner(device: Device, values: Map<String, Any>, wifiOn:
     val gateway = Gateways.isGateway(device)
 
     when {
-        gateway -> GatewayCard(device, vm, wifiOn)
+        gateway -> GatewayCard(device, vm, wifiOn, onRooms)
         sensor != null -> SensorCard(sensor)
         multi != null -> MultiLightOrb(multi, values, enabled = wifiOn) { vm.setValues(device, it) }
         spec != null -> LightOrbFor(spec, values, enabled = wifiOn) { vm.setValues(device, it) }
@@ -685,7 +687,7 @@ private fun RadarCard(r: RadarReading) {
 
 /** Brána: stav, počet podzariadení v appke a diagnostika (surová odpoveď brány na dotaz na podzariadenia). */
 @Composable
-private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
+private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean, onRooms: () -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
@@ -697,7 +699,7 @@ private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Brána", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    if (n == 0) "V appke zatiaľ nemá žiadne zariadenia" else "V appke má " + Scenes.devicesText(n),
+                    if (n == 0) "V appke zatiaľ nemá žiadne zariadenia" else "V appke má " + devicesText(n),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -717,7 +719,7 @@ private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
                 Text("Trvalé spojenie s bránou")
                 Text(
                     if (!linkOn) "Vypnuté – appka sa pýta po jednom krátkym spojením (zmeny vidí až pri obnovení)."
-                    else (linkStatus ?: if (n == 0) "Zapne sa, keď brána bude mať v appke zariadenia" else "Zapne sa, keď je appka otvorená na WiFi") +
+                    else (linkStatus ?: "Zapne sa, keď je appka otvorená na WiFi") +
                         ". Len kým je appka otvorená; zmeny z vypínačov a senzorov vidno hneď.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -726,11 +728,12 @@ private fun GatewayCard(device: Device, vm: HomeViewModel, wifiOn: Boolean) {
             DomovSwitch(checked = linkOn, onCheckedChange = { linkOn = it; vm.setGatewayLink(it) })
         }
         Text(
-            "Zigbee zariadenia (senzory, zásuvky, žiarovky) sa pridávajú cez Synchronizovať s Tuya cloudom. " +
+            "Zigbee zariadenia (senzory, zásuvky, žiarovky) pridáš v Nastavenia › Miestnosti: otvor miestnosť › + Pridať zariadenie › Nové zariadenia z brány. " +
                 "Ovládajú sa lokálne cez túto bránu, ktorá musí byť v domácej sieti.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        OutlinedButton(onClick = onRooms, modifier = Modifier.fillMaxWidth()) { Text("Otvoriť Miestnosti") }
         Button(
             enabled = wifiOn && !busy,
             onClick = {

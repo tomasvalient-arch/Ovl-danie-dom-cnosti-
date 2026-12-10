@@ -35,7 +35,6 @@ fun main() {
     check("V1 bez schémy: 25–255, 25 = 1 %", noSchema.brightMin == 25 && Light.read(noSchema, v + ("3" to 25)).whitePercent == 1 && Light.whiteBrightness(noSchema, 1)["3"] == 25)
     val v2 = mapOf<String, Any>("20" to true, "21" to "white", "22" to 10, "23" to 1000)
     check("V2 bez schémy: 10 = 1 %", Light.read(Light.detect(v2)!!, v2).whitePercent == 1)
-    check("V2: Noc 10 % -> 100", Scenes.dimCommand(Device(id = "a", name = "A", ip = "1", devId = "d", localKey = "k"), v2, 10)?.get("22") == 100)
     // svetlo s dvoma zdrojmi (22, 23, 24)
     val dual = Light.detectDual(mapOf("22" to 10, "23" to 0, "24" to "000003e803e8"), "", "")!!
     check("dvojité svetlo: 10 = 1 %, 1 % -> 10", Light.readDual(dual, mapOf("22" to 10, "23" to 0, "24" to "000003e803e8")).whitePercent == 1 && Light.dualWhiteBrightness(dual, 1)["22"] == 10)

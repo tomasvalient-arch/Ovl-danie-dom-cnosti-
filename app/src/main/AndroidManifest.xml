@@ -28,6 +28,12 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- 1.73.0: Pridať zariadenie › Otvoriť Smart Life (viditeľnosť balíkov od Androidu 11) -->
+    <queries>
+        <package android:name="com.tuya.smartlife" />
+        <package android:name="com.tuya.smart" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -180,6 +186,11 @@
             android:name=".EventsReceiver"
             android:exported="false" />
 
+        <!-- pripomienky (1.74.0): budík na termín a odsunutie notifikácie o nových pripomienkach -->
+        <receiver
+            android:name=".RemindersReceiver"
+            android:exported="false" />
+
         <!-- ranný prehľad: vlastný budík a prepočet po zmene času / časového pásma (systémové vysielania) -->
         <receiver
             android:name=".MorningBriefReceiver"
@@ -194,16 +205,6 @@
         <!-- „Varili ste?“: večerný budík, odpovede z oznámenia a prepočet po zmene času -->
         <receiver
             android:name=".MealPromptReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.TIME_SET" />
-                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- nočný jas: budík na začiatok a koniec okna a prepočet po zmene času -->
-        <receiver
-            android:name=".NightDimReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.TIME_SET" />

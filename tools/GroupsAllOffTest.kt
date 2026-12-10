@@ -1,6 +1,6 @@
 import sk.domov.ovladanie.*
 
-// Test skupín na hlavnej obrazovke a scén (Všetko vypnúť, Noc) bez Androidu.
+// Test skupín na hlavnej obrazovke a Všetko vypnúť bez Androidu.
 
 fun check(name: String, cond: Boolean) {
     println((if (cond) "OK   " else "FAIL ") + name)
@@ -72,40 +72,21 @@ fun main() {
 
     // ---------------------------------------------------------------- Všetko vypnúť
     val cfg = PresenceConfig()
-    val allOff = Scenes.allOffIds(cfg, devices, v)
+    val allOff = AllOff.allOffIds(cfg, devices, v)
     check("Všetko vypnúť predvolene: svetlá a zásuvky", allOff == setOf("a", "b", "c", "h", "i"))
     check("Všetko vypnúť: spotrebiče len ak sú vybrané pri odchode",
-        Scenes.allOffIds(cfg.copy(departIds = setOf("a", "d", "f")), devices, v) == setOf("a", "d"))
-    val plan = Scenes.allOffPlan(cfg, devices, v).associate { it.first.id to it.second }
+        AllOff.allOffIds(cfg.copy(departIds = setOf("a", "d", "f")), devices, v) == setOf("a", "d"))
+    val plan = AllOff.allOffPlan(cfg, devices, v).associate { it.first.id to it.second }
     check("príkaz svetla V2: 20=false", plan["a"] == mapOf("20" to false))
     check("príkaz svetla V1: 1=false", plan["h"] == mapOf("1" to false))
     check("viacnásobná zásuvka: všetky vypínače", plan["i"] == mapOf("1" to false, "2" to false, "3" to false))
     check("zásuvka s meraním: len vypínač", plan["b"] == mapOf("1" to false))
-    check("rolety sa nevypínajú", Scenes.offCommand(devices[5], COVER) == null)
+    check("rolety sa nevypínajú", AllOff.offCommand(devices[5], COVER) == null)
     check("svetlo s dvoma zdrojmi: aj vypínače sekcií",
-        Scenes.offCommand(dev("z", "Strop").copy(whiteSwitchDp = "51", colourSwitchDp = "52"), DUAL) == mapOf("20" to false, "51" to false, "52" to false))
-    check("bez známeho stavu nie je čo poslať", Scenes.offCommand(dev("q", "Q", "dj"), emptyMap()) == null)
+        AllOff.offCommand(dev("z", "Strop").copy(whiteSwitchDp = "51", colourSwitchDp = "52"), DUAL) == mapOf("20" to false, "51" to false, "52" to false))
+    check("bez známeho stavu nie je čo poslať", AllOff.offCommand(dev("q", "Q", "dj"), emptyMap()) == null)
 
-    // ---------------------------------------------------------------- Noc
-    val scene = NightScene(dimIds = setOf("c"), dimPercent = 10)
-    val nightOff = Scenes.nightOffIds(scene, devices, v)
-    check("Noc predvolene vypne svetlá a zásuvky okrem stlmených", nightOff == setOf("a", "b", "h", "i"))
-    val night = Scenes.nightPlan(scene, devices, v)
-    check("Noc: stlmené svetlo je prvé", night.first().first.id == "c")
-    check("Noc: stlmenie = zapnúť, biela, 10 %, teplá (V2)",
-        night.first().second == mapOf("20" to true, "21" to "white", "22" to 100, "23" to 0))
-    check("Noc: stlmenie V1 (jas 25–255, 10 % = 46)", Scenes.dimCommand(devices[7], LIGHT_V1, 10) == mapOf("1" to true, "2" to "white", "3" to 46, "4" to 0))
-    check("Noc: svetlo s dvoma zdrojmi -> biela sekcia zapnutá, farebná vypnutá",
-        Scenes.dimCommand(dev("z", "Strop").copy(whiteSwitchDp = "51", colourSwitchDp = "52"), DUAL, 20) ==
-            mapOf("20" to true, "51" to true, "52" to false, "22" to 200, "23" to 0))
-    check("Noc: zásuvku stlmiť nejde", Scenes.dimCommand(devices[1], SOCKET, 10) == null)
-    check("Noc: vlastný výber vypínaných (aj spotrebič)",
-        Scenes.nightOffIds(NightScene(offIds = setOf("a", "d", "c"), dimIds = setOf("c")), devices, v) == setOf("a", "d"))
-    val sj = NightScene(offIds = setOf("a"), dimIds = setOf("c", "h"), dimPercent = 15)
-    check("Noc: uloženie a načítanie", NightScene.fromJson(sj.toJson()) == sj)
-    check("Noc: predvolené (null) sa zachová", NightScene.fromJson(NightScene(dimIds = setOf("c")).toJson()).offIds == null)
-    check("Noc: poškodené dáta -> predvolené", NightScene.fromJson("{xx") == NightScene() && NightScene.fromJson(null) == NightScene())
-    check("slovenské tvary", Scenes.devicesText(1) == "1 zariadenie" && Scenes.devicesText(3) == "3 zariadenia" && Scenes.devicesText(7) == "7 zariadení")
+    check("slovenské tvary", devicesText(1) == "1 zariadenie" && devicesText(3) == "3 zariadenia" && devicesText(7) == "7 zariadení")
 
-    println("Všetky testy skupín a scén prešli.")
+    println("Všetky testy skupín a Všetko vypnúť prešli.")
 }

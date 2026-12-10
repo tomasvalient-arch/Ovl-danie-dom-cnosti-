@@ -67,8 +67,8 @@ private fun pasteText(context: Context): String {
 
 /** Obrazovka s horným panelom a šípkou späť (pre nastavenia, návod a pomoc). */
 @Composable
-internal fun PageScaffold(title: String, onBack: () -> Unit, subtitle: String? = null, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    SettingsSubPage(title, onBack, subtitle, content)
+internal fun PageScaffold(title: String, onBack: () -> Unit, subtitle: String? = null, actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    SettingsSubPage(title, onBack, subtitle, actions, content)
 }
 
 // ------------------------------------------------------------ nastavenia Tuya cloudu
@@ -146,6 +146,7 @@ fun CloudSettingsScreen(vm: HomeViewModel, onBack: () -> Unit, onGuide: () -> Un
         }
 
         InfoHint("Údaje sú v telefóne zašifrované v Android Keystore. Nie sú v exporte zariadení a appka ich posiela len na server Tuya vo vybranom dátovom centre.")
+        // test pravidla v bráne je od 1.73.0 v Nastavenia › Scény › Diagnostika
         if (saved != null) {
             TextButton(onClick = { confirmClear = true }) { Text("Odstrániť údaje z telefónu") }
         }
@@ -282,11 +283,11 @@ fun HelpScreen(onBack: () -> Unit) {
                 "menia – prepni niečo na zariadení a uvidíš, čo ktorá robí.",
         )
         HelpSection(
-            "Hlavná obrazovka a scény",
+            "Hlavná obrazovka",
             "• Varíme v hlavičke otvorí jedálniček (dnešné jedlá, týždeň a zásoby).\n" +
                 "• Vypínač v hlavičke (Všetko vypnúť): po potvrdení vypne to isté, čo sa vypína pri odchode (predvolene svetlá a zásuvky, spotrebiče len " +
                 "ak ich tam vyberieš). Mimo WiFi to skúsi cez Tuya cloud.\n" +
-                "• Príchod a scéna Noc sú v Nastavenia → Automatika (Vyskúšať príchod / odchod a Scéna Noc).\n" +
+                "• Príchod a odchod sú v Nastavenia → Automatika (aj Vyskúšať príchod / odchod).\n" +
                 "• Na karte Dnes + pridá udalosť; ťuknutie na Nákup otvorí zoznam.\n" +
                 "• Skupiny: podrž dlaždicu – posunieš ju v poradí alebo ju presunieš do vlastnej skupiny (napr. miestnosti).",
         )

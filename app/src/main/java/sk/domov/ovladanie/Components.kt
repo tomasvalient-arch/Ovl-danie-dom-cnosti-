@@ -206,7 +206,8 @@ fun DomovChip(label: String, selected: Boolean, enabled: Boolean = true, icon: I
         selected = selected,
         onClick = onClick,
         enabled = enabled,
-        label = { Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+        // od 1.83.0: dlhší text sa zalomí na druhý riadok (predtým sa orezal na „Bie…“)
+        label = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         leadingIcon = icon?.let { { Icon(it, contentDescription = null, modifier = Modifier.size(18.dp)) } },
         shape = RoundedCornerShape(12.dp),
         colors = FilterChipDefaults.filterChipColors(
@@ -217,13 +218,13 @@ fun DomovChip(label: String, selected: Boolean, enabled: Boolean = true, icon: I
     )
 }
 
-/** Vodorovne posúvateľný rad čipov. */
+/** Rad čipov, ktorý sa zalamuje na ďalšie riadky (od 1.83.0; predtým sa posúval do strany a čip na kraji bol orezaný). */
 @Composable
 fun ChipRow(content: @Composable () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) { content() }
 }
 

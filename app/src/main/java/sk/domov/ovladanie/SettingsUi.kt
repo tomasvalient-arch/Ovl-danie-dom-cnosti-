@@ -110,8 +110,15 @@ internal fun SettingsTab(vm: HomeViewModel, devices: List<Device>, cloudSet: Boo
         DomovCard(padding = 10.dp, spacing = 0.dp) {
             CategoryRow(
                 Sym.lightbulb, "Zariadenia",
-                "${Scenes.devicesText(devices.size)} · všetky rovnako, typové voľby v detaile zariadenia",
+                "${devicesText(devices.size)} · všetky rovnako, typové voľby v detaile zariadenia",
             ) { onPage(SettingsPage.DEVICES) }
+            val sceneUi by vm.scenes.ui.collectAsState()
+            val roomDevices = sceneUi.rooms.sumOf { it.devices.size }
+            CategoryRow(
+                Sym.home, "Miestnosti",
+                if (sceneUi.rooms.isEmpty()) "Zariadenia po miestnostiach a pravidlá zo Smart Life (len na zobrazenie)"
+                else "${sceneUi.rooms.size} ${BackupSummary.plural(sceneUi.rooms.size, "miestnosť", "miestnosti", "miestností")} · $roomDevices v miestnostiach",
+            ) { onPage(ScenePage.LIST) }
         }
 
         SectionLabel("Prepojenia a účty")
@@ -199,7 +206,7 @@ internal fun CategoryRow(icon: ImageVector, title: String, caption: String, icon
 
 /** Spoločné rozloženie podstránky nastavení: horná lišta so Späť, nadpis (a stav) a posúvateľný obsah. */
 @Composable
-internal fun SettingsSubPage(title: String, onBack: () -> Unit, subtitle: String? = null, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsSubPage(title: String, onBack: () -> Unit, subtitle: String? = null, actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -210,6 +217,7 @@ internal fun SettingsSubPage(title: String, onBack: () -> Unit, subtitle: String
                     }
                 },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Sym.arrowBack, contentDescription = "Späť") } },
+                actions = actions,
             )
         },
     ) { padding ->
@@ -253,8 +261,8 @@ internal fun SettingsDevicesPage(
     val title = if (notifyOnly) "Upozornenia zariadení" else "Zariadenia"
     val subtitle = if (notifyOnly) {
         if (listed.isEmpty()) "Žiadne zariadenie s vlastnými upozorneniami"
-        else Scenes.devicesText(listed.size)
-    } else Scenes.devicesText(devices.size) + if (wifiOn && devices.isNotEmpty()) " · odpovedá na WiFi: $online" else ""
+        else devicesText(listed.size)
+    } else devicesText(devices.size) + if (wifiOn && devices.isNotEmpty()) " · odpovedá na WiFi: $online" else ""
     SettingsSubPage(title, onBack, subtitle = subtitle) {
         if (notifyOnly) {
             InfoHint("Upozornenia konkrétneho zariadenia (napr. fritézy) nastavíš v jeho stránke. Nový typ zariadenia sa tu objaví sám, bez vlastného priečinka.")
@@ -269,7 +277,7 @@ internal fun SettingsDevicesPage(
             }
         } else if (listed.isNotEmpty()) {
             SectionLabel(if (notifyOnly) "Zariadenia s upozorneniami" else "Tvoje zariadenia")
-            Groups.arrange(listed, ::valuesOf).forEach { (group, items) ->
+            Groups.arrangeRooms(listed, Rooms.layout(vm.scenes.ui.value.rooms), ::valuesOf).forEach { (group, items) ->
                 Text(group, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 DomovCard(padding = 10.dp, spacing = 0.dp) {
                     items.forEach { d ->
@@ -305,6 +313,8 @@ internal fun SettingsDevicesPage(
         if (!notifyOnly) {
         SectionLabel("Pridať zariadenia")
         DomovCard(padding = 10.dp, spacing = 0.dp) {
+            SettingRow(Sym.home, "Miestnosti", caption = "Zariadenia po miestnostiach a pravidlá zo Smart Life (len na zobrazenie)", onClick = { onPage(ScenePage.LIST) })
+            SettingRow(Sym.add, "+ Pridať zariadenie", caption = "Zigbee cez bránu alebo WiFi zariadenie – krok za krokom", onClick = { onPage(AddPage.ROUTE) })
             SettingRow(Sym.search, "Hľadať v sieti", caption = if (wifiOn) "Nájde zariadenia na tejto WiFi" else "Len na domácej WiFi", enabled = wifiOn, onClick = onScan)
             SettingRow(Sym.sync, "Synchronizovať s Tuya cloudom", caption = if (cloudSet) "Doplní kľúče, názvy a chýbajúce zariadenia" else "Najprv nastav Tuya cloud v Prepojenia a účty", onClick = onSync)
             SettingRow(Sym.uploadFile, "Import zariadení", caption = "Zo súboru, iného telefónu alebo tinytuya", onClick = onImport)
@@ -362,6 +372,7 @@ internal fun SettingsScreenPage(vm: HomeViewModel, onBack: () -> Unit, onPage: (
             HomePartRow(Sym.darkMode, "Fáza mesiaca", "Úzky pás pod počasím (alebo samostatne, keď je počasie skryté)", layout.moon) { apply(layout.copy(moon = it)) }
             HomePartRow(Sym.calendarToday, "Dnes", "Udalosti, narodeniny a meniny", layout.today) { apply(layout.copy(today = it)) }
             HomePartRow(CartIcon, "Nákup", "Môj a spoločný nákupný zoznam", layout.shop) { apply(layout.copy(shop = it)) }
+            HomePartRow(Sym.notifications, "Pripomienky", "Čo nezabudnúť – pre teba a od ostatných", layout.remind) { apply(layout.copy(remind = it)) }
             HomePartRow(Sym.lightbulb, "Zariadenia", "Dlaždice zariadení v skupinách", layout.devices) { apply(layout.copy(devices = it)) }
         }
         InfoHint(
@@ -399,6 +410,8 @@ internal fun SettingsNotifyPage(onBack: () -> Unit, onPage: (String) -> Unit) {
     val notifyTick = rememberPresenceTick()
     val notifyDoneNow = remember(notifyTick) { runCatching { PresenceStore.config(context).notifyDone }.getOrDefault(false) }
     var shopNotify by remember { mutableStateOf(ShoppingNotify.enabled(context)) }
+    var remindChanges by remember { mutableStateOf(RemindersNotify.changesEnabled(context)) }
+    var remindDue by remember { mutableStateOf(RemindersNotify.dueEnabled(context)) }
 
     fun setShopNotify(on: Boolean) {
         shopNotify = on
@@ -406,6 +419,22 @@ internal fun SettingsNotifyPage(onBack: () -> Unit, onPage: (String) -> Unit) {
         if (on && Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    fun askIfNeeded(on: Boolean) {
+        if (on && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    fun setRemindChanges(on: Boolean) {
+        remindChanges = on
+        RemindersNotify.setChangesEnabled(context, on)
+        askIfNeeded(on)
+    }
+    fun setRemindDue(on: Boolean) {
+        remindDue = on
+        RemindersNotify.setDueEnabled(context, on)
+        askIfNeeded(on)
     }
 
     SettingsSubPage("Upozornenia", onBack, subtitle = "Čo ti appka posiela") {
@@ -427,6 +456,24 @@ internal fun SettingsNotifyPage(onBack: () -> Unit, onPage: (String) -> Unit) {
                 else "Vypnuté · zoznam sa obnoví až po otvorení appky",
                 onClick = { setShopNotify(!shopNotify) },
                 trailing = { DomovSwitch(checked = shopNotify, onCheckedChange = { setShopNotify(it) }) },
+            )
+        }
+
+        SectionLabel("Pripomienky")
+        DomovCard(padding = 10.dp, spacing = 0.dp) {
+            SettingRow(
+                Sym.notifications, "Nové pripomienky od ostatných",
+                caption = if (remindChanges) "Zapnuté · keď ti niekto pridá pripomienku alebo splní tvoju; v otvorenom zozname banner"
+                else "Vypnuté · uvidíš ich až v appke",
+                onClick = { setRemindChanges(!remindChanges) },
+                trailing = { DomovSwitch(checked = remindChanges, onCheckedChange = { setRemindChanges(it) }) },
+            )
+            SettingRow(
+                Sym.schedule, "V čase a pri príchode domov",
+                caption = if (remindDue) "Zapnuté · v čase termínu a keď niekto z domácnosti príde domov"
+                else "Vypnuté · termíny a príchod domov sa neoznamujú",
+                onClick = { setRemindDue(!remindDue) },
+                trailing = { DomovSwitch(checked = remindDue, onCheckedChange = { setRemindDue(it) }) },
             )
         }
 
@@ -494,8 +541,6 @@ internal fun SettingsAutomationPage(vm: HomeViewModel, onBack: () -> Unit, onPag
     val states by vm.states.collectAsState()
     val known by vm.known.collectAsState()
     val demo by vm.demo.collectAsState()
-    val userScenes by vm.scenes.collectAsState()
-    val dimRules by vm.dimRules.collectAsState()
     var extra by remember { mutableIntStateOf(0) }
     val tick = rememberPresenceTick() + extra
     val cfg = remember(tick) { PresenceStore.config(context) }
@@ -584,21 +629,13 @@ internal fun SettingsAutomationPage(vm: HomeViewModel, onBack: () -> Unit, onPag
                 },
                 onClick = { onPage(AutoPage.DARK) },
             )
-            SettingRow(Sym.bedtime, "Scéna Noc", caption = "Čo vypne a čo nechá zapnuté scéna Noc", onClick = { onPage("night") })
-            SettingRow(Sym.tune, "Scény", caption = userScenes.size.let { n -> if (n == 0) "Vlastné scény: svetlá a zásuvky jedným ťuknutím" else "$n · ${userScenes.joinToString(", ") { it.name }.take(60)}" }, onClick = { onPage("scenes") })
-            SettingRow(
-                Sym.darkMode, "Nočný jas",
-                caption = if (dimRules.isEmpty()) "Svetlo v noci len na slabý jas (napr. od 23:00 do 6:00)"
-                else dimRules.joinToString(" · ") { NightDim.windowText(it) + " na " + it.percent + " %" + if (it.enabled) "" else " (vypnuté)" }.take(70),
-                onClick = { onPage("nightdim") },
-            )
         }
 
         SectionLabel("Pokročilé")
         DomovCard(padding = 10.dp, spacing = 0.dp) {
             SettingRow(
                 Sym.shieldMoon, "Poistka bez cloudu",
-                caption = if (cfg.guardEnabled) "Zapnutá · ${Scenes.devicesText(cfg.guardIds.size)}" else "Vypnutá · nepovinné",
+                caption = if (cfg.guardEnabled) "Zapnutá · ${devicesText(cfg.guardIds.size)}" else "Vypnutá · nepovinné",
                 onClick = { onPage(AutoPage.GUARD) },
             )
             SettingRow(Sym.playArrow, "Vyskúšať príchod / odchod", caption = "Spustí akciu hneď, bez čakania", onClick = { onPage(AutoPage.TRY) })

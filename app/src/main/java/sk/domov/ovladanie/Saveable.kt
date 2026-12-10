@@ -13,6 +13,7 @@ object Saveables {
     val event: Saver<EventItem?, String> = json({ Events.toJson(listOf(it)) }, { Events.fromJson(it).firstOrNull() })
     val shopItem: Saver<ShopItem?, String> = json({ ShoppingList.toJson(listOf(it)) }, { ShoppingList.fromJson(it).firstOrNull() })
     val recipe: Saver<Meals.Recipe?, String> = json({ Meals.recipesToJson(listOf(it)) }, { Meals.recipesFromJson(it).firstOrNull() })
+    val reminder: Saver<Reminder?, String> = json({ Reminders.toJson(listOf(it)) }, { Reminders.fromJson(it).firstOrNull() })
     val pantryItem: Saver<Meals.PantryItem?, String> = json({ Meals.pantryToJson(listOf(it)) }, { Meals.pantryFromJson(it).firstOrNull() })
 }
 

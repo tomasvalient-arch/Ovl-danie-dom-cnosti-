@@ -35,27 +35,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     private val _known = MutableStateFlow(_devices.value.associate { it.id to (StateCache.load(app, it.id) ?: emptyMap()) })
     val known: StateFlow<Map<String, Map<String, Any>>> = _known
 
-    private val sceneStore = SceneStore(app)
-    private val _scenes = MutableStateFlow(sceneStore.scenes())
-
-    /** Vlastné scény (od 1.70.0). */
-    val scenes: StateFlow<List<UserScene>> = _scenes
-
-    private val _dimRules = MutableStateFlow(sceneStore.dimRules())
-
-    /** Pravidlá nočného jasu (čas od – do, jas v noci, jas po skončení, svetlá). */
-    val dimRules: StateFlow<List<DimRule>> = _dimRules
-
-    private val _dimStates = MutableStateFlow(NightDimStore.states(app))
-
-    /** Čo je práve stlmené (kľúč pravidlo|svetlo) – pri pravidle sa ukáže „teraz stlmené“. */
-    val dimStates: StateFlow<Map<String, DimState>> = _dimStates
-
-    /** ID scény, ktorá práve beží (null = žiadna); podľa toho sa na Domove ukáže priebeh. */
-    private val _sceneRunning = MutableStateFlow<String?>(null)
-    val sceneRunning: StateFlow<String?> = _sceneRunning
-
-    /** Krátka informácia o výsledku (Všetko vypnúť, Noc, Príchod) – zobrazí sa dole ako snackbar. */
+    /** Krátka informácia o výsledku (Všetko vypnúť, Príchod) – zobrazí sa dole ako snackbar. */
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
 
@@ -72,7 +52,6 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun saveDevices(list: List<Device>) {
         if (_demo.value) return
-        relinkScenes(list)
         if (!saver.save(list)) {
             _notice.value = if (store.isBroken) "Zoznam zariadení je poškodený a zmeny sa neukladajú – vyrieš to v Nastaveniach › Pozor – zoznam zariadení."
             else "Zariadenia sa nepodarilo uložiť."
@@ -123,7 +102,6 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     init {
         if (store.isBroken) _notice.value = "Zoznam zariadení sa nepodarilo načítať – pozri Nastavenia › Pozor – zoznam zariadení."
-        relinkScenes(_devices.value)
     }
 
     fun dismissNotice() {
@@ -209,14 +187,17 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         _foreground.value = on
     }
 
+    /** Brány miestností (1.76.0, od 1.77.0 Rooms.gateways): trvalé spojenie sa drží aj s bránou bez podzariadení v appke, aby sa dalo zistiť, čo hlási. */
+    private val _roomGateways = MutableStateFlow(Rooms.gateways(GwSceneStore.rooms(app), _devices.value))
+
     init {
         // trvalé spojenie s Zigbee bránou: len na popredí, na WiFi a mimo ukážky; inak sa o chvíľu zavrie
         viewModelScope.launch {
-            kotlinx.coroutines.flow.combine(_foreground, _wifi, _demo, _devices) { fg, net, demo, list ->
-                if (fg && net != null && !demo) net to list else null
+            kotlinx.coroutines.flow.combine(_foreground, _wifi, _demo, _devices, _roomGateways) { fg, net, demo, list, extra ->
+                if (fg && net != null && !demo) Triple(net, list, extra) else null
             }.collect { target ->
                 runCatching {
-                    if (target != null) GatewayHub.foreground(app, target.first, target.second) else GatewayHub.background()
+                    if (target != null) GatewayHub.foreground(app, target.first, target.second, target.third) else GatewayHub.background()
                 }
             }
         }
@@ -225,7 +206,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Trvalé spojenie s bránami (pri bráne sa dá vypnúť). */
     fun setGatewayLink(on: Boolean) {
         GatewayHub.setEnabled(app, on)
-        if (on && _foreground.value) _wifi.value?.let { n -> if (!_demo.value) GatewayHub.foreground(app, n, _devices.value) }
+        if (on && _foreground.value) _wifi.value?.let { n -> if (!_demo.value) GatewayHub.foreground(app, n, _devices.value, _roomGateways.value) }
     }
 
     override fun onCleared() {
@@ -330,14 +311,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         val list = Groups.setGroup(_devices.value, id, group)
         _devices.value = list
         saveDevices(list)
-    }
-
-    private val _night = MutableStateFlow(sceneStore.night())
-    val night: StateFlow<NightScene> = _night
-
-    fun saveNight(scene: NightScene) {
-        _night.value = scene
-        sceneStore.saveNight(scene)
+        reconcileRooms() // skupina s názvom miestnosti = člen miestnosti (od 1.77.0 aj vo viacerých)
     }
 
     /**
@@ -348,167 +322,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             viewModelScope.launch(safe) { _message.value = PresenceActions.depart(app, manual = true, prefix = "Všetko vypnúť (cez cloud)") }
             return
         }
-        runPlan("Všetko vypnúť") { devices, values, fresh -> Scenes.allOffSteps(PresenceStore.config(app), devices, values, fresh) }
-    }
-
-    // ------------------------------------------------------------ vlastné scény (od 1.70.0)
-
-    /** Ak sa zariadenie v appke pridalo znova (nové ID), scény sa napoja na nové ID podľa Device ID z Tuya. */
-    private fun relinkScenes(devices: List<Device>) {
-        if (devices.isEmpty()) return
-        val fixed = UserScenes.relink(_scenes.value, devices)
-        if (fixed !== _scenes.value) setScenes(fixed)
-        val dimFixed = NightDim.relink(_dimRules.value, devices)
-        if (dimFixed !== _dimRules.value) {
-            _dimRules.value = dimFixed
-            if (!_demo.value) sceneStore.saveDimRules(dimFixed)
-        }
-    }
-
-    private fun setScenes(list: List<UserScene>) {
-        _scenes.value = list
-        if (!_demo.value) sceneStore.saveScenes(list)
-    }
-
-    /** Uloží novú alebo upravenú scénu (podľa ID). Názov sa očistí; prázdny dostane predvolený. */
-    fun saveScene(scene: UserScene) {
-        val others = _scenes.value.filterNot { it.id == scene.id }
-        val name = UserScenes.cleanName(scene.name).ifBlank { UserScenes.defaultName(others) }
-        if (_scenes.value.none { it.id == scene.id } && _scenes.value.size >= UserScenes.MAX_SCENES) {
-            _message.value = "Scén je už veľa (najviac ${UserScenes.MAX_SCENES}) – niektorú najprv zmaž."
-            return
-        }
-        setScenes(UserScenes.upsert(_scenes.value, scene.copy(name = name)))
-    }
-
-    fun deleteScene(id: String) = setScenes(_scenes.value.filterNot { it.id == id })
-
-    // ------------------------------------------------------------ nočný jas (od 1.71.0)
-
-    fun refreshDimStates() {
-        _dimStates.value = NightDimStore.states(app)
-    }
-
-    private fun setDimRules(list: List<DimRule>) {
-        _dimRules.value = list
-        if (_demo.value) return
-        sceneStore.saveDimRules(list)
-        // pravidlo platí hneď: ak je teraz noc, svetlá sa stlmia; vypnuté alebo zmazané pravidlo vráti pôvodný jas
-        NightDimAlarm.check(app) { run ->
-            _dimStates.value = NightDimStore.states(app)
-            nightDimMessage(run)?.let { _message.value = it }
-        }
-    }
-
-    private fun nightDimMessage(run: NightDimRun?): String? = when {
-        run == null -> null
-        run.noWifi -> "Nočný jas uložený – jas svetiel sa zmení, keď budeš doma na WiFi."
-        run.failed > 0 -> "Nočný jas: niektoré svetlá sa nepodarilo upraviť, skúsim to znova."
-        run.done > 0 -> "Nočný jas: jas svetiel je upravený."
-        else -> null
-    }
-
-    /** Uloží nové alebo upravené pravidlo nočného jasu (podľa ID). */
-    fun saveDimRule(rule: DimRule) {
-        if (_dimRules.value.none { it.id == rule.id } && _dimRules.value.size >= NightDim.MAX_RULES) {
-            _message.value = "Pravidiel je už veľa (najviac ${NightDim.MAX_RULES}) – niektoré najprv zmaž."
-            return
-        }
-        setDimRules(NightDim.upsert(_dimRules.value, rule))
-    }
-
-    fun deleteDimRule(id: String) = setDimRules(_dimRules.value.filterNot { it.id == id })
-
-    fun moveScene(id: String, delta: Int) = setScenes(UserScenes.move(_scenes.value, id, delta))
-
-    /**
-     * Spustí vlastnú scénu (len na domácej WiFi). Položky jedného zariadenia idú jedným príkazom; zariadenia na rôznych
-     * miestach idú naraz, podzariadenia jednej Zigbee brány po jednom (brána zvláda málo spojení). Zlyhané zariadenia
-     * sa skúsia ešte raz. Čo sa nedá poslať (zariadenie chýba, nepozná sa stav, nepodporovaný druh), sa vypíše.
-     */
-    fun runScene(id: String) {
-        val scene = _scenes.value.firstOrNull { it.id == id } ?: return
-        val running = _sceneRunning.value
-        if (running != null) {
-            val name = _scenes.value.firstOrNull { it.id == running }?.name
-            _message.value = "Scéna ${name ?: ""} ešte beží – počkaj chvíľu.".replace("  ", " ")
-            return
-        }
-        val network = if (_demo.value) null else _wifi.value
-        if (network == null && !_demo.value) {
-            _message.value = "Scéna ${scene.name} – nie si na WiFi, ovládanie funguje len v domácej sieti."
-            return
-        }
-        _sceneRunning.value = scene.id
-        viewModelScope.launch(safe) {
-            try {
-                val devices = _devices.value
-                val values = HashMap<String, Map<String, Any>>()
-                val used = scene.items.mapNotNull { UserScenes.deviceOf(it, devices) }.distinctBy { it.id }
-                // zariadenia, ktorých stav appka nepozná (nikdy neodpovedali), sa najprv opýtame
-                if (network != null) {
-                    val unknown = used.filter { valuesOf(it).isEmpty() }
-                    if (unknown.isNotEmpty()) {
-                        coroutineScope {
-                            unknown.map { d ->
-                                async(Dispatchers.IO) { d to runCatching { DeviceClient.readState(network, d) }.getOrNull() }
-                            }.awaitAll()
-                        }.forEach { (d, read) -> if (read != null) values[d.id] = read }
-                    }
-                }
-                val plan = UserScenes.plan(scene, devices) { values[it.id] ?: valuesOf(it) }
-                val skipped = plan.skips.map { "${it.label} (${it.reason})" }
-                if (plan.sends.isEmpty()) {
-                    _message.value = UserScenes.resultText(scene.name, emptyList(), emptyList(), skipped)
-                    return@launch
-                }
-                val base = { d: Device -> values[d.id] ?: valuesOf(d) }
-                val failedAt = HashMap<String, Throwable>()
-                val okIds = LinkedHashSet<String>()
-                if (network == null) {
-                    // ukážkový režim: nič sa neposiela, len sa prepíše stav
-                    plan.sends.forEach { s -> setState(s.device.id, DeviceState.Online(base(s.device) + s.cmd)); okIds += s.device.id }
-                } else {
-                    suspend fun pass(sends: List<PlanSend>) {
-                        val results = coroutineScope {
-                            UserScenes.lanes(sends).map { lane ->
-                                async(Dispatchers.IO) {
-                                    lane.map { s -> s to runCatching { DeviceClient.setValues(network, s.device, s.cmd, "scéna ${scene.name}") } }
-                                }
-                            }.awaitAll().flatten()
-                        }
-                        for ((s, r) in results) {
-                            if (r.isSuccess) { okIds += s.device.id; failedAt.remove(s.device.id); apply(s.device, Result.success(base(s.device) + s.cmd)) }
-                            else failedAt[s.device.id] = r.exceptionOrNull() ?: Exception()
-                        }
-                    }
-                    pass(plan.sends)
-                    if (failedAt.isNotEmpty()) {
-                        delay(700)
-                        pass(plan.sends.filter { it.device.id in failedAt })
-                    }
-                }
-                val ok = plan.sends.filter { it.device.id in okIds }.map { it.device.name }
-                val failed = plan.sends.filter { it.device.id !in okIds }.map { s ->
-                    "${s.device.name} (${DeviceClient.shortError(failedAt[s.device.id] ?: Exception()).lowercase()})"
-                }
-                val msg = UserScenes.resultText(scene.name, ok, failed, skipped)
-                if (!_demo.value) PresenceStore.log(app, msg)
-                _message.value = msg
-                if (network != null) {
-                    delay(800)
-                    plan.sends.filter { it.device.id in okIds }.forEach { refresh(it.device, quiet = true) }
-                }
-            } finally {
-                _sceneRunning.value = null
-            }
-        }
-    }
-
-    /** Scéna Noc (len na WiFi): stlmí vybrané svetlá na teplú bielu a ostatné vypne. */
-    fun runNight() {
-        val scene = _night.value
-        runPlan("Noc") { devices, values, fresh -> Scenes.nightSteps(scene, devices, values, fresh) }
+        runPlan("Všetko vypnúť") { devices, values, fresh -> AllOff.allOffSteps(PresenceStore.config(app), devices, values, fresh) }
     }
 
     /** Príchod ručne: zapne zariadenia vybrané pre príchod (bez ohľadu na zotmenie). */
@@ -521,7 +335,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Hromadná akcia (Všetko vypnúť, Noc) podľa bezpečných pravidiel SafeOff: rizikové zariadenia (fritéza, ohrievač,
+     * Hromadná akcia (Všetko vypnúť) podľa bezpečných pravidiel SafeOff: rizikové zariadenia (fritéza, ohrievač,
      * neznáme) sa pred akciou čerstvo prečítajú; bez čerstvého stavu sa preskočia. Po odoslaní sa ich stav overí a ak
      * sa niečo zaplo (fritéza varí), hneď sa pošle Stop a zobrazí varovanie.
      */
@@ -762,8 +576,22 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         if (_demo.value) return Result.success(emptyList())
         val network = _wifi.value ?: return Result.failure(java.io.IOException("Telefón nie je na WiFi"))
         val res = withContext(Dispatchers.IO) { runCatching { DeviceClient.gatewayInfo(network, device) } }
+        // cid podzariadení, ktoré brána spomenie (aj tie, čo appka nepozná), si zapamätá – ponúknu sa v Miestnostiach
+        res.onSuccess { list -> runCatching { GatewayHub.recordSeen(app, device.devId, SeenCids.fromTexts(list)) } }
         return res.map { list -> list.map { TechInfo.redact(it, device) } }
             .recoverCatching { throw java.io.IOException(DeviceClient.describe(it)) }
+    }
+
+    /**
+     * Jedna požiadavka na Tuya cloud (Scény, Diagnostika, Pridať zariadenie) s rovnakým klientom (podpis, token).
+     * Vyhodí IllegalStateException, ak cloud nie je nastavený, inak chybu z [block] (CloudException s kódom Tuya).
+     */
+    suspend fun <T> cloudCall(block: (TuyaCloudClient) -> T): T {
+        val config = _cloud.value ?: throw IllegalStateException("Tuya cloud nie je nastavený")
+        return withContext(Dispatchers.IO) {
+            val client = cloudClient ?: TuyaCloudClient(config).also { cloudClient = it }
+            block(client)
+        }
     }
 
     /** Model vecí a posledné hodnoty z Tuya cloudu; null = cloud nie je nastavený. */
@@ -1188,6 +1016,134 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         return warning
     }
 
+    // ------------------------------------------------------------ Pridať zariadenie › Zigbee cez bránu (1.73.0)
+
+    /** Podzariadenia brány z Tuya cloudu (GET /v1.0/devices/{brána}/sub-devices). Chyba = výnimka s kódom Tuya. */
+    suspend fun gatewaySubs(gw: Device): List<CloudDevice> =
+        cloudCall { DeviceAdd.parseSubDevices(it.gatewaySubDevices(gw.devId), gw.devId) }
+
+    /**
+     * Pridá podzariadenie brány: z cloudu dotiahne popis hodnôt (spec + model vecí), voliteľne ho dá do miestnosti
+     * [room] (skupina na karte Domov). Vráti null pri úspechu, inak text chyby.
+     */
+    suspend fun addSubDevice(c: CloudDevice, gw: Device, room: String): String? = try {
+        val schema = cloudCall { it.mapping(c) }?.let { Schema.parseMapping(it) } ?: emptyMap()
+        addOrUpdate(DeviceAdd.toDevice(c, schema, gw.devId, room))
+        cloudList = null
+        reconcileRooms()
+        null
+    } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        CloudParse.describe(e)
+    }
+
+    /** Znova načíta popis hodnôt zariadenia z cloudu (napr. vypínač bez známych tlačidiel). Vráti chybu alebo null. */
+    suspend fun reloadSchema(d: Device): String? = try {
+        val mapping = cloudCall { it.mapping(CloudDevice(id = d.devId, name = d.name, localKey = "")) }
+        if (mapping == null) "Tuya cloud popis hodnôt neposlal." else {
+            val schema = Schema.parseMapping(mapping)
+            if (schema.isEmpty()) "Popis hodnôt je prázdny." else { addOrUpdate(d.copy(schema = schema), reload = false); null }
+        }
+    } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        CloudParse.describe(e)
+    }
+
+    // ------------------------------------------------------------ miestnosti (1.77.0)
+
+    private fun setRooms(rooms: List<SceneRoom>) {
+        scenes.saveRooms(rooms)
+        _roomGateways.value = Rooms.gateways(rooms, _devices.value)
+    }
+
+    private fun setDevices(list: List<Device>) {
+        if (list == _devices.value) return
+        _devices.value = list
+        saveDevices(list)
+        DomovWidgetProvider.redrawAll(app)
+    }
+
+    private fun roomList() = scenes.ui.value.rooms
+
+    private fun roomById(id: String) = roomList().find { it.id == id }
+
+    private fun saveRoom(room: SceneRoom) = setRooms(GatewayScenes.updateRoom(roomList(), room))
+
+    /**
+     * Zosúladí miestnosti so zariadeniami (migrácia z 1.73–1.76, obnova staršej zálohy, skupina v nastavení zariadenia):
+     * skupina s názvom miestnosti → člen miestnosti, staré Scény → členovia (brána, vypínač, svetlá).
+     */
+    fun reconcileRooms() {
+        if (_demo.value) return // ukážkové zariadenia sú len v pamäti – nič neukladať
+        val (rooms, devs) = Rooms.migrate(roomList(), _devices.value)
+        if (rooms != roomList()) setRooms(rooms)
+        setDevices(devs)
+        _roomGateways.value = Rooms.gateways(roomList(), _devices.value)
+    }
+
+    /** Zoznam zariadení z Tuya cloudu (názvy a ID na priradenie pravidiel z Tuya zariadeniam v appke); prázdny, ak sa nedá. */
+    suspend fun cloudDeviceList(): List<CloudDevice> = withContext(Dispatchers.IO) {
+        runCatching { cloudDevices().second }.getOrDefault(emptyList())
+    }
+
+    /** Nová miestnosť; chyba (prázdny alebo obsadený názov) ako text. */
+    fun createRoom(name: String): Result<SceneRoom> {
+        Rooms.nameError(name, roomList())?.let { return Result.failure(IllegalArgumentException(it)) }
+        val room = SceneRoom(name = name.trim())
+        setRooms(roomList() + room)
+        return Result.success(room)
+    }
+
+    /** Premenuje miestnosť. Vráti text chyby, alebo null. */
+    fun renameRoom(roomId: String, name: String): String? = Rooms.rename(roomList(), roomId, name).fold(
+        onSuccess = { setRooms(it); null },
+        onFailure = { it.message },
+    )
+
+    /** Zmaže miestnosť LEN v telefóne (do Tuya sa nič nezapisuje); zariadenia ostanú v appke aj v iných miestnostiach. */
+    fun deleteRoom(roomId: String, onDone: () -> Unit = {}) {
+        scenes.deleteRoom(roomId) {
+            _roomGateways.value = Rooms.gateways(roomList(), _devices.value)
+            onDone()
+        }
+    }
+
+    /** Pridá zariadenia z appky (Device ID) do miestnosti. */
+    fun addDevicesToRoom(roomId: String, devIds: Collection<String>) {
+        val room = roomById(roomId) ?: return
+        saveRoom(Rooms.add(room, devIds))
+    }
+
+    /** Odoberie zariadenie z miestnosti (LEN v telefóne; v appke a v iných miestnostiach ostane, v Tuya sa nič nemení). */
+    fun removeFromRoom(roomId: String, devId: String) {
+        val room = roomById(roomId) ?: return
+        saveRoom(Rooms.remove(room, devId))
+        _roomGateways.value = Rooms.gateways(roomList(), _devices.value)
+    }
+
+    /** Cid podzariadení, ktoré brána hlásila a appka ich nepozná. */
+    fun seenCids(gw: Device): List<SeenCid> = GatewayHub.seen(app, gw.devId)
+
+    /** Opýta sa brány na jej podzariadenia (zapamätá si aj cid, ktoré cloud nepozná). Vráti text chyby, alebo null. */
+    suspend fun discoverGateway(gw: Device): String? = gatewayInfo(gw).exceptionOrNull()?.message
+
+    /**
+     * Nové zariadenie brány do miestnosti: pridá sa do appky (z cloudu s popisom hodnôt, alebo len podľa brány – senzor
+     * pohybu sa pozná podľa hodnôt) a do miestnosti [room] (názov). Null = hotovo, inak text chyby.
+     */
+    suspend fun addToRoom(e: Rooms.SubEntry, gw: Device, room: String): String? {
+        val target = roomList().find { Rooms.same(it.name, room) }
+        e.device?.let { d -> if (target != null) addDevicesToRoom(target.id, listOf(d.devId)) else if (room.isNotBlank()) { setGroup(d.id, room) }; return null }
+        val err = e.cloud?.let { addSubDevice(it, gw, room) } ?: run {
+            val d = DeviceAdd.localDevice(gw.devId, e.cid, e.seen?.dps.orEmpty(), room)
+            addOrUpdate(d)
+            e.seen?.dps?.takeIf { it.isNotEmpty() }?.let { StateCache.save(app, d.id, it, StateCache.SRC_PUSH) }
+            null
+        }
+        reconcileRooms()
+        return err
+    }
+
     /** IP adresa zariadenia z posledného hľadania v sieti (na zobrazenie v zozname chýbajúcich). */
     fun syncIp(devId: String): String? = syncFound[devId]?.ip
 
@@ -1204,8 +1160,19 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /**
      * Kúrenie cez Honeywell cloud – úplne oddelené od zoznamu Tuya zariadení, takže ho automatika príchod/odchod,
-     * Všetko vypnúť ani Noc nikdy nezmenia. Deklarované na konci triedy (po všetkých ostatných poliach).
+     * Všetko vypnúť nikdy nezmení. Deklarované na konci triedy (po všetkých ostatných poliach).
      */
     val heat = HeatController(app, viewModelScope)
+    /** Miestnosti a pravidlá z Tuya len na čítanie (od 1.84.0); používa ten istý klient Tuya cloudu. */
+    val scenes = SceneController(app, viewModelScope) { _cloud.value?.let { cfg -> cloudClient ?: TuyaCloudClient(cfg).also { cloudClient = it } } }
     val weather = WeatherController(app, viewModelScope)
+
+    init {
+        // migrácia z 1.73–1.76: skupiny zariadení a staré Scény sa stanú členmi miestností; potom pri každej novej skupine
+        // (pridanie do miestnosti z Pridať zariadenie, skupina v nastavení zariadenia, obnova zálohy)
+        reconcileRooms()
+        viewModelScope.launch {
+            _devices.collect { list -> if (list.any { it.group.isNotBlank() && it.group.trim() !in Groups.AUTO }) reconcileRooms() }
+        }
+    }
 }

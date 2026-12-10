@@ -103,6 +103,26 @@ fun interface HttpTransport {
     fun execute(method: String, url: String, headers: Map<String, String>, body: String?): HttpResult
 }
 
+
+/**
+ * Poistka od 1.84.0: Domov do Tuya NIČ nezapisuje – žiadne pravidlá, scény ani prepojenia (to sa nastavuje v Smart Life).
+ * Povolené sú len čítania (GET) a jediný zápis: príkaz zariadeniu (POST /v1.0/iot-03/devices/{id}/commands = zapnúť / vypnúť svetlo
+ * z appky). Všetko ostatné [check] odmietne výnimkou ešte pred odoslaním. Pozri tools/TuyaWriteGuardTest.kt.
+ */
+object TuyaWriteGuard {
+    private val COMMAND = Regex("""/v1\.0/iot-03/devices/[A-Za-z0-9_\-]+/commands""")
+
+    fun allowed(method: String, path: String): Boolean {
+        val m = method.trim().uppercase()
+        if (m == "GET") return true
+        return m == "POST" && COMMAND.matches(path.substringBefore('?'))
+    }
+
+    fun check(method: String, path: String) {
+        if (!allowed(method, path)) throw IllegalStateException("Domov nezapisuje do Tuya ($method $path). Pravidlá a scény sa nastavujú v aplikácii Smart Life.")
+    }
+}
+
 /** Bežné HTTPS cez HttpURLConnection. */
 object UrlConnectionTransport : HttpTransport {
     override fun execute(method: String, url: String, headers: Map<String, String>, body: String?): HttpResult =
@@ -142,6 +162,7 @@ class TuyaCloudClient(
     }
 
     private fun call(method: String, path: String, query: Map<String, String>, body: String?): JSONObject {
+        TuyaWriteGuard.check(method, path)
         val t = clock()
         val n = nonce()
         val signHeaders = mutableListOf<Pair<String, String>>()

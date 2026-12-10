@@ -166,7 +166,7 @@ fun BackupScreen(onBack: () -> Unit) {
     }
 
     SettingsSubPage("Záloha a obnovenie", onBack, subtitle = "Zašifrovaný súbor so všetkým") {
-            InfoHint("Jeden súbor obsahuje zariadenia (aj kľúče a popisy), scénu Noc, príchod a odchod, domácnosť, upozornenia fritézy a nastavenia appky.")
+            InfoHint("Jeden súbor obsahuje zariadenia (aj kľúče a popisy), príchod a odchod, domácnosť, upozornenia fritézy a nastavenia appky.")
 
             SectionLabel("Vytvoriť zálohu")
             DomovCard {

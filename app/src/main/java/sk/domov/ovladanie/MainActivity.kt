@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
     /** Povolené sú len známe obrazovky (appku môže spustiť aj iná appka cez spúšťač). */
     private fun pageFrom(intent: Intent?): String? {
         val page = intent?.getStringExtra(EXTRA_PAGE) ?: return null
-        if (page in setOf("shopping", "shopping-mine", "shopping-shared", "events", "events-add", "chat", "meals")) {
+        if (page in setOf("shopping", "shopping-mine", "shopping-shared", "events", "events-add", "chat", "meals", "reminders", "reminders-add")) {
             // thread len spoločný alebo moja DM (MainActivity je exportovaná – extra môže poslať aj iná appka)
             val self = HouseholdStore.phoneId(this)
             val thread = intent.getStringExtra(ChatEngine.EXTRA_THREAD)
@@ -84,12 +84,12 @@ class MainActivity : ComponentActivity() {
         vm.weather.refresh()
         // upozornenia na udalosti: pošle, čo zmeškal budík, a nastaví ďalší
         EventReminders.check(this)
+        // pripomienky: zmeškané termíny a budík na najbližší
+        runCatching { RemindersAlarm.check(this) }
         // ranný prehľad: obnoví budík (napr. po vynútenom zastavení appky) a dobehne zmeškaný
         MorningBriefAlarm.check(this)
         // „Varili ste?“: obnoví večerný budík
         runCatching { MealPromptAlarm.schedule(this) }
-        // nočný jas: dobehne zmenu jasu, ktorú budík nestihol (telefón nebol doma), a obnoví budík
-        runCatching { NightDimAlarm.check(this) }
         runCatching { HouseSyncEngine.schedule(this) }
         runCatching { HouseSyncEngine.request(this) }
         runCatching { HouseSyncEngine.startListening(this) }

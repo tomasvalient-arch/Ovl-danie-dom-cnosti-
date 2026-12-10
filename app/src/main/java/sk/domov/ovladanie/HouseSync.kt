@@ -28,6 +28,8 @@ object HouseSync {
     const val KIND_RECIPE = "recipe"
     const val KIND_MEAL = "meal"
     const val KIND_PANTRY = "pantry"
+    /** Pripomienky (od 1.74.0); staršia verzia ich ako neznámy druh preskočí. */
+    const val KIND_REMIND = "remind"
 
     /**
      * Časť príliš veľkého záznamu (napr. recept s dlhým postupom nad limit správy ntfy). Nie je v [KINDS]: staršia verzia
@@ -39,7 +41,7 @@ object HouseSync {
     private const val PART_MAX_COUNT = 64
     private const val PART_MAX_ENTRIES = 100
     private const val PART_MAX_CHARS = 200_000
-    val KINDS = setOf(KIND_EVENT, KIND_SHOP, KIND_RECIPE, KIND_MEAL, KIND_PANTRY)
+    val KINDS = setOf(KIND_EVENT, KIND_SHOP, KIND_RECIPE, KIND_MEAL, KIND_PANTRY, KIND_REMIND)
     const val TYPE_ITEMS = "items"
     const val TYPE_WANT = "want"
     const val TOMBSTONE_MS = 90L * 24 * 60 * 60 * 1000

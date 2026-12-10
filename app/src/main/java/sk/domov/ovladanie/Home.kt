@@ -127,8 +127,6 @@ internal fun HomeMain(
     val context = LocalContext.current
     val known by vm.known.collectAsState()
     val demo by vm.demo.collectAsState()
-    val userScenes by vm.scenes.collectAsState()
-    val sceneRunning by vm.sceneRunning.collectAsState()
     val message by vm.message.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(message) {
@@ -164,6 +162,8 @@ internal fun HomeMain(
     val shopItems = remember(pagesOpen, tick) { ShoppingStore.items(context) }
     // udalosti a narodeniny: znova sa načítajú po návrate z obrazovky Udalosti
     val eventItems = remember(pagesOpen, tick) { EventsStore.visible(context) }
+    // pripomienky (1.74.0): karta pod Nákupom a dnešné termíny v karte Dnes
+    val remindItems = remember(pagesOpen, tick) { RemindersStore.items(context) }
 
     fun values(d: Device): Map<String, Any> = deviceValues(d, states, known)
 
@@ -191,14 +191,12 @@ internal fun HomeMain(
     var confirmAllOff by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf<Device?>(null) }
 
-    val groups = Groups.arrange(devices, ::values)
+    val sceneRooms by vm.scenes.ui.collectAsState()
+    // 1.77.0: miestnosti s ich zariadeniami (zariadenie vo viacerých miestnostiach je v každej), ostatné podľa typu
+    val groups = Groups.arrangeRooms(devices, Rooms.layout(sceneRooms.rooms), ::values)
     // Pridať zariadenie: diskrétne + pri skupine Svetlá (alebo Nastavenia › Zariadenia).
-    val addDevice: () -> Unit = {
-        if (wifiOn) onScan() else scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar("Zariadenia sa v sieti hľadajú len na domácej WiFi. Mimo domu ich pridáš v Nastaveniach › Zariadenia (Tuya cloud alebo import).")
-        }
-    }
+    // 1.73.0: „+“ otvorí Pridať zariadenie (Zigbee cez bránu alebo WiFi)
+    val addDevice: () -> Unit = { onPage(AddPage.ROUTE) }
     val firstName = remember(pagesOpen) { HouseholdStore.customName(context) }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -332,7 +330,7 @@ internal fun HomeMain(
 
             if (layout.today) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "events") {
-                    TodayRow(events = eventItems, onClick = { onPage("events") }, tick = tick, onAdd = { onPage("events-add") })
+                    TodayRow(events = eventItems, onClick = { onPage("events") }, tick = tick, onAdd = { onPage("events-add") }, reminders = remindItems, onReminders = { onPage("reminders") })
                 }
             }
             if (layout.shop) {
@@ -340,12 +338,9 @@ internal fun HomeMain(
                     ShoppingRow(items = shopItems, onMine = { onPage("shopping-mine") }, onShared = { onPage("shopping-shared") })
                 }
             }
-
-            // vlastné scény (1.70.0): riadok sa ukáže, keď je aspoň jedna scéna so zariadením
-            val runnableScenes = userScenes.filter { it.items.isNotEmpty() }
-            if (runnableScenes.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }, key = "scenes") {
-                    ScenesRow(scenes = runnableScenes, running = sceneRunning, onRun = { vm.runScene(it) }, onManage = { onPage("scenes") })
+            if (layout.remind) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "remind") {
+                    RemindersRow(items = remindItems, onClick = { onPage("reminders") }, onAdd = { onPage("reminders-add") })
                 }
             }
 
@@ -362,7 +357,7 @@ internal fun HomeMain(
                     Row(modifier = Modifier.fillMaxWidth().padding(top = 10.dp, start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         Text(
-                            if (hasPower == list.size) Groups.onText(onCount, list.size) else Scenes.devicesText(list.size),
+                            if (hasPower == list.size) Groups.onText(onCount, list.size) else devicesText(list.size),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -378,7 +373,7 @@ internal fun HomeMain(
                         }
                     }
                 }
-                items(list, key = { it.id }) { device ->
+                items(list, key = { "g_${name}_${it.id}" }) { device ->
                     Tile(
                         device = device,
                         state = states[device.id] ?: DeviceState.Loading,
@@ -428,7 +423,7 @@ internal fun HomeMain(
     }
 
     if (confirmAllOff) {
-        val plan = Scenes.allOffIds(cfg, devices, ::values)
+        val plan = AllOff.allOffIds(cfg, devices, ::values)
         val names = devices.filter { it.id in plan }.map { it.name }
         DomovAlert(
             onDismissRequest = { confirmAllOff = false },
@@ -437,7 +432,7 @@ internal fun HomeMain(
             text = {
                 Text(
                     if (names.isEmpty()) "Nie je vybraté žiadne zariadenie. Výber je rovnaký ako pri odchode (Príchod a odchod → Pri odchode vypnúť)."
-                    else "Vypne sa ${Scenes.devicesText(names.size)}: ${names.joinToString()}.\n\nVýber je rovnaký ako pri odchode – predvolene svetlá a zásuvky, spotrebiče len ak ich tam vyberieš." +
+                    else "Vypne sa ${devicesText(names.size)}: ${names.joinToString()}.\n\nVýber je rovnaký ako pri odchode – predvolene svetlá a zásuvky, spotrebiče len ak ich tam vyberieš." +
                         (if (devices.any { it.id in plan && SafeOff.risky(it, values(it)) }) "\n\nSpotrebiče sa nikdy nezapnú: fritéza sa len zastaví, ak práve varí; keď appka nevie zistiť stav, preskočí ju." else "") +
                         if (!wifiOn) "\n\nNie si na WiFi – pôjde to cez Tuya cloud (ak je nastavený)." else "",
                 )
@@ -593,7 +588,7 @@ internal fun presenceStateText(s: PresenceStatus, cfg: PresenceConfig, now: Long
     PresenceState.UNKNOWN -> "Zisťujem, či si doma…"
 }
 
-/** Scéna ako malá pilulka (Príchod, Noc, Všetko vypnúť). Zvýraznená = jantárová. */
+/** Dlaždica jedného zariadenia na hlavnej obrazovke. */
 @Composable
 private fun Tile(
     device: Device,
@@ -838,70 +833,3 @@ private fun EmptyHome(
         TextButton(onClick = onHelp) { Text("Pomoc") }
     }
 }
-
-/** Nastavenie scény Noc: ktoré svetlá ostanú stlmené a čo sa vypne. */
-@Composable
-internal fun NightSceneScreen(vm: HomeViewModel, onBack: () -> Unit) {
-    val devices by vm.devices.collectAsState()
-    val scene by vm.night.collectAsState()
-    val known by vm.known.collectAsState()
-    val states by vm.states.collectAsState()
-    fun values(d: Device): Map<String, Any> = deviceValues(d, states, known)
-    val offIds = Scenes.nightOffIds(scene.copy(dimIds = emptySet()), devices, ::values)
-    var percent by remember(scene.dimPercent) { androidx.compose.runtime.mutableFloatStateOf(scene.dimPercent.toFloat()) }
-
-    SettingsSubPage("Scéna Noc", onBack, subtitle = "Stlmené svetlá a čo vypnúť") {
-            InfoHint("Tlačidlo Noc na hlavnej obrazovke vypne vybrané zariadenia a vybrané svetlá nechá stlmené na teplú bielu. Funguje na domácej WiFi.")
-            SectionLabel("Nechať svietiť stlmené")
-            DomovCard(padding = 8.dp, spacing = 0.dp) {
-                val lights = devices.filter { Scenes.canDim(it, values(it)) || AutoDevices.kind(it, values(it)) == AutoKind.LIGHT }
-                if (lights.isEmpty()) Text("Zatiaľ žiadne svetlo s jasom.", modifier = Modifier.padding(8.dp))
-                lights.forEach { d ->
-                    val checked = d.id in scene.dimIds
-                    CheckRow(verticalPadding = 2.dp, title = d.name, caption = if (Scenes.canDim(d, values(d))) null else "stav zatiaľ neznámy – zapne sa, keď odpovie", checked = checked) {
-                        vm.saveNight(scene.copy(dimIds = if (checked) scene.dimIds - d.id else scene.dimIds + d.id))
-                    }
-                }
-            }
-            DomovCard {
-                LabeledSlider(
-                    title = "Jas stlmených svetiel",
-                    value = percent,
-                    range = 1f..50f,
-                    enabled = true,
-                    valueText = { "${it.roundToInt()} %" },
-                    onFinished = { percent = it; vm.saveNight(scene.copy(dimPercent = it.roundToInt().coerceIn(1, 100))) },
-                )
-            }
-            SectionLabel("Vypnúť")
-            DomovCard(padding = 8.dp, spacing = 0.dp) {
-                devices.filter { AutoDevices.canDepart(AutoDevices.kind(it, values(it))) }.forEach { d ->
-                    val dimmed = d.id in scene.dimIds
-                    val checked = d.id in offIds && !dimmed
-                    CheckRow(verticalPadding = 2.dp, title = d.name, caption = if (dimmed) "ostane stlmené" else kindLabel(AutoDevices.kind(d, values(d))), checked = checked, enabled = !dimmed) {
-                        val base = offIds.toMutableSet()
-                        if (checked) base -= d.id else base += d.id
-                        vm.saveNight(scene.copy(offIds = base))
-                    }
-                }
-            }
-            TextButton(onClick = { vm.saveNight(NightScene(dimIds = scene.dimIds, dimPercent = scene.dimPercent)) }) {
-                Text("Predvolený výber (všetky svetlá a zásuvky)")
-            }
-    }
-}
-
-private fun kindLabel(k: AutoKind) = when (k) {
-    AutoKind.LIGHT -> "svetlo"
-    AutoKind.SOCKET -> "zásuvka"
-    AutoKind.FAN -> "ventilátor"
-    AutoKind.FRYER -> "fritéza"
-    AutoKind.HEATER -> "ohrievač"
-    AutoKind.THERMOSTAT -> "termostat"
-    AutoKind.COVER -> "rolety"
-    AutoKind.SENSOR -> "senzor"
-    AutoKind.GATEWAY -> "brána"
-    AutoKind.OTHER -> "zariadenie"
-    AutoKind.UNKNOWN -> "neznáme zariadenie"
-}
-

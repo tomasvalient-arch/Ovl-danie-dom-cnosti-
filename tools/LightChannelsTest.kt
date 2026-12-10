@@ -103,14 +103,11 @@ fun main() {
     check("CLT1: príchod zapne len hlavné", arrive["20"] == true && flags(arrive) == 5)
     val arriveAll = LightChannels.arrive(ml.copy(arriveAll = true), masterOff)
     check("CLT1: príchod so všetkými zapne oba", flags(arriveAll) == 7)
-    val dim = LightChannels.dim(ml, both, 10)
-    check("CLT1: Noc = len hlavné, teplá biela 10 %", LightChannels.decodeMix(dim["51"])!!.let { it.flags == 5 && it.wb == 100 && it.wc == 0 })
     check("CLT1: cloud kód na vypnutie", LightChannels.offCodes(ml, CLT1_SCHEMA) == listOf("switch_led"))
 
     // integrácia so scénami a príchodom
-    check("Scény: Všetko vypnúť vypne DP 20", Scenes.offCommand(clt, both) == mapOf<String, Any>("20" to false))
+    check("Scény: Všetko vypnúť vypne DP 20", AllOff.offCommand(clt, both) == mapOf<String, Any>("20" to false))
     check("Príchod: zapne hlavné cez DP 51", AutoDevices.arriveCommand(clt, masterOff)?.let { flags(it) == 5 } == true)
-    check("Scény: Noc stlmí len hlavné", Scenes.dimCommand(clt, both, 10)?.let { flags(it) == 5 } == true)
 
     // DP 51 chýba v hlásení: odvodí sa z 20/21
     val noMix = CLT1_VALUES - "51"
@@ -125,7 +122,7 @@ fun main() {
     // --- bežná žiarovka ostáva jedno svetlo
     check("RGBCW žiarovka: nie je viackanálová", LightChannels.detect(dev("Obývačka", "dj", BULB_SCHEMA), BULB_VALUES) == null)
     check("RGBCW žiarovka bez schémy: nie je viackanálová", LightChannels.detect(dev("Lampa", "", emptyMap()), BULB_VALUES) == null)
-    check("RGBCW žiarovka: Všetko vypnúť ako doteraz", Scenes.offCommand(dev("Obývačka", "dj", BULB_SCHEMA), BULB_VALUES) == mapOf<String, Any>("20" to false))
+    check("RGBCW žiarovka: Všetko vypnúť ako doteraz", AllOff.offCommand(dev("Obývačka", "dj", BULB_SCHEMA), BULB_VALUES) == mapOf<String, Any>("20" to false))
     // žiarovka s mix_rgbcw (biela + farba naraz v jednej žiarovke) sa automaticky nedelí
     val mixBulb = dev("Lampa", "dj", BULB_SCHEMA + ("51" to r("mix_rgbcw")))
     val mixBulbVals = BULB_VALUES + ("51" to MIX_WHITE_ONLY)

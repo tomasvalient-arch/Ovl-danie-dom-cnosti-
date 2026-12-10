@@ -129,7 +129,6 @@ object BackupSpec {
     const val DEVICES_FILE = "domov"
     private val FILES: Map<String, (String) -> Boolean> = linkedMapOf(
         DEVICES_FILE to { k -> k == "devices" },
-        "domov_scenes" to { _ -> true },
         "domov_presence" to { k -> k == "config" },
         "domov_household" to { k -> k == "id" || k == "name" || k == "key" || k == "members" },
         "domov_fryer" to { k -> k.startsWith("set_") },
@@ -146,6 +145,10 @@ object BackupSpec {
         // staršie appky neznámy súbor pri obnove preskočia. Ide do zálohy vždy (aj bez „prihlasovacích údajov“) – bez hlavného hesla je nečitateľný.
         "domov_vault" to { k -> k == "blob" },
         "domov_meals" to { k -> k == "recipes" || k == "plan" || k == "pantry" || k == "home" }, // od 1.60 (jedálniček)
+        // od 1.73 (Scény v bráne): len nastavenie; ID pravidiel v cloude (domov_gwscenes_ids) sa nezálohujú
+        "domov_gwscenes" to { k -> k == "rooms" },
+        // od 1.74 (pripomienky): zoznam vrátane súkromných; poslané upozornenia a pohľad sa nezálohujú
+        "domov_reminders" to { k -> k == "items" },
     )
     val files: Set<String> get() = FILES.keys
     fun included(file: String, key: String): Boolean = FILES[file]?.invoke(key) == true
@@ -278,7 +281,6 @@ data class BackupSummary(
     val arrive: Int,
     val depart: Int,
     val presenceOn: Boolean,
-    val nightSet: Boolean,
     val household: Boolean,
     val members: Int,
     val fryerSettings: Int,
@@ -290,10 +292,10 @@ data class BackupSummary(
     val chatFiles: Int = 0,
     /** Trezor Heslá v zálohe (od 1.69.11). */
     val vault: Boolean = false,
-    /** Vlastné scény v zálohe (od 1.70.0). */
-    val scenes: Int = 0,
-    /** Pravidlá nočného jasu v zálohe (od 1.71.0). */
-    val dimRules: Int = 0,
+    /** Miestnosti (od 1.84.0 bez pravidiel – tie sú v Smart Life). */
+    val sceneRooms: Int = 0,
+    /** Zariadenia v miestnostiach spolu (od 1.77.0 členstvo v miestnosti; jedno zariadenie môže byť vo viacerých). */
+    val sceneDevices: Int = 0,
 ) {
     fun lines(): List<String> = buildList {
         add("${devices} ${plural(devices, "zariadenie", "zariadenia", "zariadení")}, $groups ${plural(groups, "skupina", "skupiny", "skupín")}")
@@ -301,15 +303,15 @@ data class BackupSummary(
             if (arrive + depart > 0 || presenceOn) "Príchod a odchod: ${if (presenceOn) "zapnutý" else "vypnutý"}, pri príchode $arrive, pri odchode $depart"
             else "Príchod a odchod: nenastavený",
         )
-        add("Scéna Noc: " + if (nightSet) "nastavená" else "predvolená")
-        if (scenes > 0) add("Vlastné scény: $scenes")
-        if (dimRules > 0) add("Nočný jas: $dimRules ${plural(dimRules, "pravidlo", "pravidlá", "pravidiel")}")
         if (household) add("Domácnosť: kľúč domácnosti" + if (members > 0) ", $members ${plural(members, "ďalší telefón", "ďalšie telefóny", "ďalších telefónov")}" else "")
         if (fryerSettings > 0) add("Upozornenia fritézy: $fryerSettings")
         if (chatMessages > 0) add(
             "Chat: $chatMessages ${plural(chatMessages, "správa", "správy", "správ")}" +
                 if (chatFiles > 0) ", $chatFiles ${plural(chatFiles, "príloha", "prílohy", "príloh")} (väčšie alebo prebytočné prílohy sa do zálohy nemusia zmestiť)"
                 else " (textová história; prílohy len ak sa zmestia do limitu zálohy 20 MB)",
+        )
+        if (sceneRooms > 0) add(
+            "Miestnosti: $sceneRooms ${plural(sceneRooms, "miestnosť", "miestnosti", "miestností")}, $sceneDevices ${plural(sceneDevices, "zariadenie", "zariadenia", "zariadení")} v miestnostiach",
         )
         if (vault) add("Heslá: trezor v zálohe (zašifrovaný hlavným heslom trezora; po obnove ho treba odomknúť týmto heslom)")
         add(
@@ -374,14 +376,12 @@ object Backup {
             }
         }
         (p.prefs["domov_presence"]?.get("config") as? String)?.let { if (runCatching { JSONObject(it) }.isFailure) bad("príchod a odchod") }
-        (p.prefs["domov_scenes"]?.get("night") as? String)?.let { if (runCatching { JSONObject(it) }.isFailure) bad("scéna Noc") }
-        (p.prefs["domov_scenes"]?.get("list") as? String)?.let { if (runCatching { JSONArray(it) }.isFailure) bad("vlastné scény") }
-        (p.prefs["domov_scenes"]?.get("dim") as? String)?.let { if (runCatching { JSONArray(it) }.isFailure) bad("nočný jas") }
         // trezor Heslá: musí to byť platný blob (zlý by pri obnove prepísal dobrý trezor); obsah sa nikdy nerozbaľuje
         (p.prefs["domov_vault"]?.get("blob") as? String)?.let {
             val ok = runCatching { VaultCrypto.idOf(java.util.Base64.getDecoder().decode(it)) }.getOrNull() != null
             if (!ok) bad("heslá")
         }
+        (p.prefs["domov_gwscenes"]?.get("rooms") as? String)?.let { if (!GatewayScenes.isValidJson(it)) bad("scény") }
         p.cloud?.let { if (it.optString("id").isBlank() || it.optString("secret").isBlank()) bad("Tuya cloud") }
         p.evohome?.let { if (it.optString("email").isBlank() || it.optString("password").isBlank()) bad("Honeywell") }
     }
@@ -393,15 +393,15 @@ object Backup {
         val cfg = (p.prefs["domov_presence"]?.get("config") as? String)?.let { runCatching { JSONObject(it) }.getOrNull() }
         val hh = p.prefs["domov_household"].orEmpty()
         val members = (hh["members"] as? String)?.let { runCatching { JSONArray(it).length() }.getOrNull() } ?: 0
+        val rooms = GatewayScenes.fromJson(p.prefs["domov_gwscenes"]?.get("rooms") as? String)
         return BackupSummary(
+            sceneRooms = rooms.size,
+            sceneDevices = rooms.sumOf { it.devices.size },
             devices = devs.length(),
             groups = groups.size,
             arrive = cfg?.optJSONArray("arrive")?.length() ?: 0,
             depart = cfg?.optJSONArray("depart")?.length() ?: 0,
             presenceOn = cfg?.optBoolean("enabled", false) == true,
-            nightSet = p.prefs["domov_scenes"]?.containsKey("night") == true,
-            scenes = (p.prefs["domov_scenes"]?.get("list") as? String)?.let { runCatching { JSONArray(it).length() }.getOrNull() } ?: 0,
-            dimRules = (p.prefs["domov_scenes"]?.get("dim") as? String)?.let { runCatching { JSONArray(it).length() }.getOrNull() } ?: 0,
             household = hh["key"] != null,
             vault = (p.prefs["domov_vault"]?.get("blob") as? String)?.isNotEmpty() == true,
             members = members,
@@ -489,14 +489,13 @@ object Backup {
             when (file) {
                 BackupSpec.DEVICES_FILE -> m["devices"] = JSONArray(result).toString()
                 "domov_presence" -> mergePresence(c["config"] as? String, b["config"] as? String, idMap, added)?.let { m["config"] = it }
-                "domov_scenes" -> {
-                    if (c["night"] == null) (b["night"] as? String)?.let { m["night"] = mapIds(it, idMap) }
-                    mergeScenes(c["list"] as? String, b["list"] as? String, idMap)?.let { m["list"] = it }
-                    mergeDimRules(c["dim"] as? String, b["dim"] as? String, idMap)?.let { m["dim"] = it }
-                }
                 "domov_household" -> for ((k, v) in b) if (k !in m) m[k] = v
                 // trezor Heslá sa nedá zlúčiť (šifrovaný blob): existujúci trezor v telefóne ostane, zo zálohy sa vezme, len keď v telefóne nie je
                 "domov_vault" -> if (m["blob"] == null) b["blob"]?.let { m["blob"] = it }
+                // scény: existujúce miestnosti / vypínače / svetlá ostanú, chýbajúce sa doplnia zo zálohy
+                "domov_gwscenes" -> (b["rooms"] as? String)?.let { br ->
+                    m["rooms"] = GatewayScenes.toJson(GatewayScenes.merge(GatewayScenes.fromJson(c["rooms"] as? String), GatewayScenes.fromJson(br)))
+                }
                 else -> for ((k, v) in b) {
                     val prefix = listOf("set_", "modes_", "recipes_").firstOrNull { k.startsWith(it) }
                     val key = if (prefix != null) prefix + (idMap[k.removePrefix(prefix)] ?: k.removePrefix(prefix)) else k
@@ -516,59 +515,6 @@ object Backup {
             versionCode = backup.versionCode,
             created = backup.created,
         )
-    }
-
-    /**
-     * Vlastné scény (1.70.0): scény z telefónu ostanú, scény zo zálohy, ktoré tu ešte nie sú (podľa ID), sa pridajú;
-     * zariadenia v ich položkách sa prepíšu na ID zariadení v telefóne.
-     */
-    private fun mergeScenes(cur: String?, bak: String?, idMap: Map<String, String>): String? {
-        if (bak == null) return cur
-        return runCatching {
-            val out = if (cur == null) JSONArray() else JSONArray(cur)
-            val have = HashSet<String>()
-            for (i in 0 until out.length()) out.optJSONObject(i)?.optString("id")?.let { have += it }
-            val b = JSONArray(bak)
-            for (i in 0 until b.length()) {
-                val o = b.optJSONObject(i) ?: continue
-                if (o.optString("id") in have) continue
-                val copy = JSONObject(o.toString())
-                val items = copy.optJSONArray("items")
-                if (items != null) for (k in 0 until items.length()) {
-                    val item = items.optJSONObject(k) ?: continue
-                    idMap[item.optString("dev")]?.let { item.put("dev", it) }
-                }
-                out.put(copy)
-            }
-            out.toString()
-        }.getOrDefault(cur ?: bak)
-    }
-
-    /**
-     * Pravidlá nočného jasu (1.71.0): pravidlá z telefónu ostanú, pravidlá zo zálohy, ktoré tu ešte nie sú (podľa ID),
-     * sa pridajú (najviac [NightDim.MAX_RULES]); zariadenia v ich svetlách sa prepíšu na ID zariadení v telefóne.
-     */
-    private fun mergeDimRules(cur: String?, bak: String?, idMap: Map<String, String>): String? {
-        if (bak == null) return cur
-        return runCatching {
-            val out = if (cur == null) JSONArray() else JSONArray(cur)
-            val have = HashSet<String>()
-            for (i in 0 until out.length()) out.optJSONObject(i)?.optString("id")?.let { have += it }
-            val b = JSONArray(bak)
-            for (i in 0 until b.length()) {
-                if (out.length() >= NightDim.MAX_RULES) break
-                val o = b.optJSONObject(i) ?: continue
-                if (o.optString("id") in have) continue
-                val copy = JSONObject(o.toString())
-                val targets = copy.optJSONArray("targets")
-                if (targets != null) for (k in 0 until targets.length()) {
-                    val t = targets.optJSONObject(k) ?: continue
-                    idMap[t.optString("dev")]?.let { t.put("dev", it) }
-                }
-                out.put(copy)
-            }
-            out.toString()
-        }.getOrDefault(cur ?: bak)
     }
 
     private fun mapIds(json: String, idMap: Map<String, String>): String = runCatching {

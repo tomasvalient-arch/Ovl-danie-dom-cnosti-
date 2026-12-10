@@ -207,7 +207,7 @@ private fun ShareQrScreen(
                             ShareEvent.ApkDownloaded -> downloads++
                             is ShareEvent.Joined -> {
                                 joined = ev.name
-                                PresenceStore.log(context, "Zdieľanie appky: telefón „${ev.name}“ dostal ${Scenes.devicesText(chosen.size)}.")
+                                PresenceStore.log(context, "Zdieľanie appky: telefón „${ev.name}“ dostal ${devicesText(chosen.size)}.")
                             }
                         }
                     }
@@ -266,9 +266,9 @@ private fun ShareQrScreen(
             Hint(if (opened > 0) "Stránka otvorená ${opened}×" else "Čakám, kým druhý telefón otvorí odkaz…")
             if (downloads > 0) Hint("Appka stiahnutá ${downloads}×")
             joined?.let {
-                Text("Telefón „$it“ sa pripojil a dostal ${Scenes.devicesText(chosen.size)}.", color = Domov.colors.good)
+                Text("Telefón „$it“ sa pripojil a dostal ${devicesText(chosen.size)}.", color = Domov.colors.good)
             }
-            Hint("Zdieľa sa: ${Scenes.devicesText(chosen.size)}" +
+            Hint("Zdieľa sa: ${devicesText(chosen.size)}" +
                 (if (household) ", spoločná automatika" else "") +
                 (if (shareHeat) ", kúrenie Honeywell" else "") +
                 (if (shareCloud) ", Tuya cloud" else ""))
@@ -307,7 +307,7 @@ internal fun JoinHouseholdScreen(vm: HomeViewModel, onBack: () -> Unit) {
             if (!vm.heat.ui.value.configured) { vm.heat.login(p.heatEmail, p.heatPassword); lines += "Kúrenie Honeywell: prihlasujem…" }
             else lines += "Kúrenie Honeywell už bolo nastavené – ponechané."
         }
-        PresenceStore.log(context, "Pripojené k domácnosti od „${p.from}“: ${Scenes.devicesText(list.size)}.")
+        PresenceStore.log(context, "Pripojené k domácnosti od „${p.from}“: ${devicesText(list.size)}.")
         PresenceService.sync(context)
         return lines
     }
