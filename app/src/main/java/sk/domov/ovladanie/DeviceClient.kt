@@ -21,7 +21,10 @@ object DeviceClient {
             e is java.io.EOFException ||
             (e is java.net.SocketException &&
                 e !is java.net.ConnectException &&
-                e !is java.net.NoRouteToHostException)
+                e !is java.net.NoRouteToHostException) ||
+            // odmietnuté spojenie príde hneď (nečaká sa na časový limit): zariadenie môže byť len na chvíľu zaneprázdnené
+            // (lacné čipy zvládnu jedno spojenie naraz), preto sa skúsi ešte dvakrát
+            (e is java.net.ConnectException && Connectivity.classify(e) == ConnFailure.REFUSED)
 
     /**
      * Vykoná operáciu so zariadením tak, aby sa dve operácie na tom istom zariadení nikdy neprekrývali,
@@ -51,6 +54,21 @@ object DeviceClient {
         return TuyaDevice(r.ip, TuyaDevice.DEFAULT_PORT, r.devId, r.localKey, r.version, network.socketFactory, r.cid)
     }
 
+    /**
+     * Skúška nastavenia zariadenia pre samoopravy (iná verzia protokolu, nový local key z cloudu): prečíta stav s IP, kľúčom
+     * a verziou z [d]. Bez opakovania, nič neukladá a výnimku von nepustí – len true (stav sa prečítal) alebo false.
+     */
+    fun tryRead(network: Network, d: Device): Boolean {
+        if (d.isSub || Gateways.isGateway(d) || d.ip.isBlank()) return false
+        val lock = locks.getOrPut(Gateways.lockKey(d)) { Any() }
+        return synchronized(lock) {
+            runCatching {
+                closeLive(d)
+                readStateOnce(network, d)
+            }.isSuccess
+        }
+    }
+
     /** Načíta všetky hodnoty (DP) zariadenia, zoradené podľa čísla DP. */
     fun readState(network: Network, d: Device): Map<String, Any> = try {
         // brána a jej podzariadenia: cez trvalé spojenie, ak je otvorené (žiadne ďalšie spojenie s bránou)
@@ -64,7 +82,7 @@ object DeviceClient {
     private val hiddenMisses = ConcurrentHashMap<String, Int>()
 
     private fun readStateOnce(network: Network, d: Device): Map<String, Any> {
-        if (Gateways.route(d).ip.isBlank()) throw IOException("Zariadenie nemá nastavenú IP adresu")
+        if (Gateways.route(d).ip.isBlank()) throw NoIpException()
         if (Gateways.isGateway(d)) {
             // brána nemá vlastné hodnoty: stačí, že sa s ňou dá spojiť a odpovie (zoznam jej podzariadení)
             client(network, d).subdevQuery(1200)
@@ -75,22 +93,22 @@ object DeviceClient {
             // skryté DP (napr. 51 mix_rgbcw) zariadenie v bežnom stave neposiela – vyžiadame ich v tom istom spojení
             val texts = client(network, d).queryWithExtra(arrayOf(hidden.toIntArray()), 900, true)
             val first = texts.firstOrNull().orEmpty()
-            if (first.isBlank()) throw IOException("Zariadenie neposlalo žiadne dáta")
-            if (LocalDps.parse(first) == null) throw IOException("Neočakávaná odpoveď zariadenia: $first")
+            if (first.isBlank()) throw badReply(d, "Zariadenie neposlalo žiadne dáta")
+            if (LocalDps.parse(first) == null) throw badReply(d, "Neočakávaná odpoveď zariadenia: $first")
             val merged = LocalDps.merge(texts)
             if (hidden.any { merged.containsKey(it.toString()) }) hiddenMisses.remove(d.devId) else hiddenMisses.merge(d.devId, 1, Int::plus)
             return merged
         }
         val text = client(network, d).query()
-        if (text.isBlank()) throw IOException("Zariadenie neposlalo žiadne dáta")
+        if (text.isBlank()) throw badReply(d, "Zariadenie neposlalo žiadne dáta")
         val json = try {
             JSONObject(text)
         } catch (e: Exception) {
-            throw IOException(unexpected(d, text))
+            throw badReply(d, unexpected(d, text))
         }
         val dps = json.optJSONObject("dps")
             ?: json.optJSONObject("data")?.optJSONObject("dps")
-            ?: throw IOException(unexpected(d, text))
+            ?: throw badReply(d, unexpected(d, text))
         val out = HashMap<String, Any>()
         for (key in dps.keys()) {
             val v = dps.get(key)
@@ -98,6 +116,14 @@ object DeviceClient {
         }
         return out.toSortedMap(compareBy<String>({ it.toIntOrNull() ?: Int.MAX_VALUE }, { it }))
     }
+
+    /**
+     * Chyba pri odpovedi, ktorá nie je stav. Samostatné zariadenie: nesúlad (zlý local key, iná verzia protokolu, alebo je
+     * na tej IP iné zariadenie), appka potom skúša nájsť novú IP, kľúč aj verziu sama. Podzariadenie za bránou: len
+     * offline, vybité alebo mimo dosahu, to nie je nesúlad.
+     */
+    private fun badReply(d: Device, message: String): IOException =
+        if (d.isSub) IOException(message) else UnexpectedReplyException(message)
 
     /** Text chyby pri odpovedi bez hodnôt; podzariadenie za bránou býva offline, vybité alebo mimo dosahu. */
     private fun unexpected(d: Device, text: String): String =
@@ -109,7 +135,7 @@ object DeviceClient {
      * vráti texty odpovedí (môže byť prázdny zoznam, ak brána mlčí).
      */
     fun gatewayInfo(network: Network, d: Device): List<String> = exclusive(d) {
-        if (Gateways.route(d).ip.isBlank()) throw IOException("Brána nemá nastavenú IP adresu")
+        if (Gateways.route(d).ip.isBlank()) throw NoIpException("Brána nemá nastavenú IP adresu")
         client(network, d).subdevQuery(1500)
     }
 
@@ -118,7 +144,7 @@ object DeviceClient {
      * poslalo, aj DP mimo popisu z cloudu.
      */
     fun probeAll(network: Network, d: Device): Map<String, Any> = exclusive(d) {
-        if (Gateways.route(d).ip.isBlank()) throw IOException("Zariadenie nemá nastavenú IP adresu")
+        if (Gateways.route(d).ip.isBlank()) throw NoIpException()
         val groups = LocalDps.PROBE_GROUPS.map { it.toIntArray() }.toTypedArray()
         LocalDps.merge(client(network, d).queryWithExtra(groups, 1200, false))
     }
@@ -217,7 +243,7 @@ object DeviceClient {
      */
     fun liveSend(network: Network, d: Device, values: Map<String, Any>) {
         if (values.isEmpty()) return
-        if (Gateways.route(d).ip.isBlank()) throw IOException("Zariadenie nemá nastavenú IP adresu")
+        if (Gateways.route(d).ip.isBlank()) throw NoIpException()
         val json = JSONObject()
         for ((k, v) in values) json.put(k, v)
         CommandLog.addThrottled(d.devId, "live", "→ $json  [posuvník]", 1000)
@@ -249,8 +275,12 @@ object DeviceClient {
 
     /** Dlhší popis chyby pre obrazovku zariadenia. */
     fun describe(t: Throwable): String = when (t) {
-        is java.net.SocketTimeoutException -> "Zariadenie neodpovedá (skontroluj IP adresu a či je zapnuté)"
-        is java.net.ConnectException -> "Nedá sa pripojiť (skontroluj IP adresu)"
+        is java.net.SocketTimeoutException ->
+            "Zariadenie neodpovedá (je vypnuté, odpojené od WiFi, má inú IP adresu alebo ho drží iná appka)."
+        is java.net.ConnectException ->
+            if (Connectivity.classify(t) == ConnFailure.REFUSED) "Zariadenie spojenie odmietlo (zrejme ho práve drží iná appka, napr. Tuya)."
+            else "Zariadenie nie je dostupné (skontroluj IP adresu a WiFi)."
+        is java.net.NoRouteToHostException, is java.net.UnknownHostException -> "Zariadenie nie je dostupné (skontroluj IP adresu a WiFi)."
         is TuyaDevice.DeviceException ->
             "Zariadenie vrátilo chybu (kód ${t.code}). Býva to dočasné, skús znova. " +
                 "Ak sa to opakuje, vypni zariadenie zo zásuvky na pár sekúnd."

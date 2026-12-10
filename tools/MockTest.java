@@ -238,6 +238,51 @@ public class MockTest {
                 System.out.println("zlý kľúč: OK (" + e.getMessage() + ")");
             }
         }
+        // nesúlad s protokolom (iná služba na IP, zlý kontrolný súčet) = ProtocolException; zavreté spojenie = EOFException.
+        // Podľa toho appka pozná, že treba hľadať novú IP / kľúč / verziu, a nie len čakať.
+        for (String ver : new String[]{"3.3", "3.4", "3.5"}) {
+            for (int kind = 0; kind < 3; kind++) {
+                final int k = kind;
+                try (ServerSocket ss = new ServerSocket(0)) {
+                    Thread t = new Thread(() -> {
+                        try (Socket s = ss.accept()) {
+                            s.getInputStream().read(new byte[512]); // prvý rámec od klienta
+                            if (k == 2) return; // zatvorí spojenie bez odpovede
+                            ByteBuffer b = ByteBuffer.allocate(256);
+                            if (k == 0) {
+                                b.putInt(0xDEADBEEF).put(new byte[60]); // celkom iný formát (iné zariadenie / služba)
+                            } else {
+                                int tail = ver.equals("3.3") ? 4 : 32;
+                                int payload = ver.equals("3.3") ? 16 : 48;
+                                b.putInt(0x000055AA).putInt(1).putInt(ver.equals("3.3") ? 0x0A : 0x04).putInt(payload + tail + 4);
+                                byte[] junk = new byte[payload + tail];
+                                Arrays.fill(junk, (byte) 0x5A); // kontrolný súčet nesedí
+                                b.put(junk).putInt(0x0000AA55);
+                            }
+                            s.getOutputStream().write(Arrays.copyOf(b.array(), b.position()));
+                            s.getOutputStream().flush();
+                            Thread.sleep(300);
+                        } catch (Exception ignored) { }
+                    });
+                    t.setDaemon(true); t.start();
+                    String what = ver + (k == 0 ? " iný formát" : k == 1 ? " zlý súčet" : " zavreté spojenie");
+                    try {
+                        new TuyaDevice("127.0.0.1", ss.getLocalPort(), "dev123", "0123456789abcdef", ver, null).query();
+                        System.out.println(what + ": CHYBA (nezlyhalo)"); failures++;
+                    } catch (TuyaDevice.ProtocolException e) {
+                        boolean ok = k != 2;
+                        System.out.println(what + " -> ProtocolException: " + (ok ? "OK" : "CHYBA") + " (" + e.getMessage() + ")");
+                        if (!ok) failures++;
+                    } catch (EOFException e) {
+                        boolean ok = k == 2;
+                        System.out.println(what + " -> EOFException: " + (ok ? "OK" : "CHYBA") + " (" + e.getMessage() + ")");
+                        if (!ok) failures++;
+                    } catch (IOException e) {
+                        System.out.println(what + ": CHYBA zlý typ " + e.getClass().getSimpleName() + " (" + e.getMessage() + ")"); failures++;
+                    }
+                }
+            }
+        }
         System.exit(failures == 0 ? 0 : 1);
     }
 }

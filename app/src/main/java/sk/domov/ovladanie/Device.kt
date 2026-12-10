@@ -64,7 +64,8 @@ sealed interface DeviceState {
     /** Hodnoty môžu byť Boolean, číslo alebo text. */
     data class Online(val values: Map<String, Any>) : DeviceState
 
-    data class Error(val message: String) : DeviceState
+    /** [kind] = prečo sa nepodarilo spojiť (null = neznáme, napr. ukážkový režim); podľa neho dlaždica ukáže dôvod a appka vie, čo skúsiť. */
+    data class Error(val message: String, val kind: ConnFailure? = null) : DeviceState
 }
 
 private fun readLabels(o: JSONObject): Map<String, String> {

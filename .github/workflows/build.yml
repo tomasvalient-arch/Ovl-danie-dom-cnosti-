@@ -2,7 +2,8 @@ name: Zostaviť APK a Domov PC
 
 on:
   push:
-    branches: [main, master, pc-ovladanie]
+    # zostavuje sa každá vetva (pracovné vetvy sa len zostavia); release vzniká len z main / master
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
@@ -76,15 +77,33 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Zostaviť APK
+        shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk Domov.apk
+          set +e
+          ./gradlew :app:assembleRelease --no-daemon 2>&1 | tee gradle.log
+          st=${PIPESTATUS[0]}
+          set -e
+          if [ "$st" -ne 0 ]; then
+            # chyby kompilácie Kotlinu aj ako anotácie, aby boli vidieť bez otvárania celého logu
+            grep -E '^e: ' gradle.log | head -40 | sed 's/^/::error::/' || true
+            exit "$st"
+          fi
+
+      # AGP pri minSdk 26 vynechá podpis v1; apksigner pridá v1 + v2 + v3 (rovnaký kľúč ako doteraz, aby šla aktualizácia cez starú appku)
+      - name: Podpísať APK (v1 + v2 + v3)
+        run: sh tools/sign-release.sh Domov.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: Domov
           path: Domov.apk
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: gradle-log
+          path: gradle.log
 
   release:
     needs: [pc-testy, pc-windows, build]

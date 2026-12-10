@@ -18,7 +18,11 @@ javac -d "$OUT/disc" $S/tuya/TuyaDiscovery.java tools/DiscoveryTest.java && java
 kotlinc $S/Light.kt tools/LightTest.kt -include-runtime -d "$OUT/light.jar" 2>/dev/null && java -jar "$OUT/light.jar"
 kotlinc $S/Fryer.kt tools/FryerTest.kt -include-runtime -d "$OUT/fryer.jar" 2>/dev/null && java -jar "$OUT/fryer.jar"
 javac -d "$OUT/stubs" tools/stubs/android/content/*.java
-PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Groups.kt $S/AllOff.kt $S/Wording.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/WeatherAuto.kt $S/HomeCard.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt $S/Vault.kt $S/CloudState.kt $S/HousePresence.kt $S/GatewayRule.kt $S/GatewayScenes.kt $S/DeviceAdd.kt $S/Rooms.kt $S/TriggerText.kt $S/RuleBuilder.kt $S/TuyaImport.kt $S/TuyaRulesView.kt"
+PURE="$S/Schema.kt $S/Templates.kt $S/Device.kt $S/ConnFailure.kt $S/Light.kt $S/Fryer.kt $S/Found.kt $S/TuyaCloud.kt $S/Presence.kt $S/Sun.kt $S/Household.kt $S/Groups.kt $S/AllOff.kt $S/Wording.kt $S/DeviceList.kt $S/LightChannels.kt $S/Live.kt $S/SafeOff.kt $S/FryerWatch.kt $S/Backup.kt $S/Weather.kt $S/WeatherAuto.kt $S/HomeCard.kt $S/AppShare.kt $S/Http.kt $S/Zigbee.kt $S/Masked.kt $S/CommandLog.kt $S/Vault.kt $S/CloudState.kt $S/HousePresence.kt $S/GatewayRule.kt $S/GatewayScenes.kt $S/DeviceAdd.kt $S/Rooms.kt $S/TriggerText.kt $S/RuleBuilder.kt $S/TuyaImport.kt $S/TuyaRulesView.kt"
+# zlyhanie pripojenia (1.84.1): druh chyby, dôvod na dlaždici, opakovanie, samoopravy (iná verzia / nový kľúč)
+javac -d "$OUT/tuya" $S/tuya/TuyaDevice.java
+kotlinc -cp "$OUT/stubs:$JSON:$OUT/tuya" $PURE $S/Connectivity.kt tools/ConnectivityTest.kt -include-runtime -d "$OUT/connectivity.jar" 2>/dev/null
+java -cp "$OUT/connectivity.jar:$OUT/stubs:$JSON:$OUT/tuya" ConnectivityTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/SchemaTest.kt -include-runtime -d "$OUT/schema.jar" 2>/dev/null
 java -cp "$OUT/schema.jar:$OUT/stubs:$JSON" SchemaTestKt
 kotlinc -cp "$OUT/stubs:$JSON" $PURE tools/CloudTest.kt -include-runtime -d "$OUT/cloud.jar" 2>/dev/null

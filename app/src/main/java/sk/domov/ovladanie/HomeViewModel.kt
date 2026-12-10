@@ -185,6 +185,47 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
     private val _foreground = MutableStateFlow(false)
     fun setForeground(on: Boolean) {
         _foreground.value = on
+        // po návrate do appky sa pauzy pred ďalším pokusom o offline zariadenia začnú odznova (hneď po 4 s)
+        if (on) {
+            failures.clear()
+            retryAt.clear()
+        }
+    }
+
+    /** Offline zariadenia (od 1.84.1): koľkokrát po sebe zlyhali a kedy ich skúsiť znova (RetryPlan). */
+    private val failures = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val retryAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun noteFailure(id: String) {
+        val n = (failures[id] ?: 0) + 1
+        failures[id] = n
+        retryAt[id] = System.currentTimeMillis() + RetryPlan.delayMs(n)
+    }
+
+    private fun noteSuccess(id: String) {
+        failures.remove(id)
+        retryAt.remove(id)
+    }
+
+    init {
+        // Offline zariadenie sa kým je appka otvorená na WiFi samo skúša znova (po 4, 8, 15, 30 a potom každých 60 s).
+        // Dôvod: lacné Tuya čipy (LED pásy) zvládnu jedno lokálne spojenie naraz a práve ho môže držať Tuya appka; predtým
+        // sa zariadenie, ktoré raz zlyhalo, obnovilo až pri ďalšom otvorení appky alebo potiahnutí obrazovky.
+        viewModelScope.launch(Dispatchers.Default + LogOnError) {
+            while (true) {
+                delay(2_000)
+                try {
+                    val now = System.currentTimeMillis()
+                    val onWifi = _wifi.value != null && !_demo.value
+                    val due = _devices.value.filter { d ->
+                        RetryPlan.due(_states.value[d.id] is DeviceState.Error, d.isSub, retryAt[d.id], now, _foreground.value, onWifi)
+                    }
+                    if (due.isNotEmpty()) withContext(Dispatchers.Main) { due.forEach { refresh(it, quiet = true) } }
+                } catch (e: Exception) {
+                    // chyba pri jednom kole slučku nikdy nezastaví
+                }
+            }
+        }
     }
 
     /** Brány miestností (1.76.0, od 1.77.0 Rooms.gateways): trvalé spojenie sa drží aj s bránou bez podzariadení v appke, aby sa dalo zistiť, čo hlási. */
@@ -734,17 +775,59 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            // IP je už opravená (ak sa našla nová); zariadenia, ktoré napriek tomu odpovedajú „nerozumiem“, ešte vyskúšame s inou verziou / kľúčom
+            delay(1_500)
+            runCatching { healMismatched(network) }
         }
     }
 
-    private fun isUnreachable(t: Throwable?): Boolean =
-        t is java.net.SocketTimeoutException || t is java.net.ConnectException ||
-            t is java.net.NoRouteToHostException || t is java.net.UnknownHostException ||
-            (t is java.io.IOException && t.message == "Zariadenie nemá nastavenú IP adresu")
+    /** Local keys z posledného pýtania sa Tuya cloudu (devId -> kľúč) a kedy sa cloud naposledy pýtal. */
+    private var cloudKeys: Map<String, String> = emptyMap()
+    private var lastKeyLookup = 0L
+
+    /** Kedy sa naposledy skúšali samoopravy jednotlivých zariadení (najviac raz za 10 minút). */
+    private val lastHeal = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Zariadenia, ktoré odpovedajú, ale appka im nerozumie (zlý local key alebo verzia protokolu; napr. po opätovnom spárovaní
+     * v Tuya appke alebo po aktualizácii firmvéru zariadenia): skúsi nový local key z Tuya cloudu (ak je nastavený) a ostatné
+     * verzie protokolu. Nové nastavenie sa uloží len vtedy, keď sa s ním zo zariadenia naozaj prečíta stav, takže funkčné
+     * nastavenie sa nikdy nepokazí. Najviac raz za 10 minút na zariadenie, cloud sa pýta najviac raz za 30 minút.
+     */
+    private suspend fun healMismatched(network: Network) {
+        val now = System.currentTimeMillis()
+        val ids = _devices.value
+            .filter { d ->
+                !d.isSub && !Gateways.isGateway(d) &&
+                    (_states.value[d.id] as? DeviceState.Error)?.kind == ConnFailure.MISMATCH &&
+                    Heal.due(lastHeal[d.id], now)
+            }
+            .map { it.id }
+        if (ids.isEmpty()) return
+        if (_cloud.value?.isComplete == true && Heal.cloudLookupDue(lastKeyLookup, now)) {
+            lastKeyLookup = now
+            cloudKeys = withContext(Dispatchers.IO) {
+                runCatching { cloudDevices().second.associate { it.id to it.localKey } }.getOrDefault(emptyMap())
+            }
+        }
+        for (id in ids) {
+            if (_wifi.value == null || _demo.value) return
+            // aktuálne nastavenia; medzitým sa zariadenie mohlo pripojiť (napr. po oprave IP) alebo zmeniť
+            val d = _devices.value.firstOrNull { it.id == id } ?: continue
+            if ((_states.value[id] as? DeviceState.Error)?.kind != ConnFailure.MISMATCH) continue
+            lastHeal[id] = System.currentTimeMillis()
+            val cloudKey = cloudKeys[d.devId]
+            val healed = withContext(Dispatchers.IO) {
+                Heal.firstWorking(d, cloudKey) { trial -> DeviceClient.tryRead(network, trial) }
+            } ?: continue
+            addOrUpdate(healed.device)
+            _message.value = healed.text(d.name)
+        }
+    }
 
     /** Zapíše výsledok do stavu appky, do cache pre widgety a prekreslí widgety. */
     private fun apply(device: Device, rawResult: Result<Map<String, Any>>) {
-        if (isUnreachable(rawResult.exceptionOrNull())) autoFixIp()
+        if (Connectivity.shouldRescan(rawResult.exceptionOrNull())) autoFixIp()
         // skryté DP (51 mix_rgbcw), ktoré zariadenie tentoraz neposlalo, ostanú z predchádzajúceho stavu
         val previous = (_states.value[device.id] as? DeviceState.Online)?.values
         val result = rawResult.map { fresh ->
@@ -753,6 +836,7 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             runCatching { dragGuard.filter(device.id, previous, kept) }.getOrDefault(kept)
         }
         result.onSuccess {
+            noteSuccess(device.id)
             // denník: zmena zapnuté/vypnuté, ktorú appka vidí (po príkaze alebo pri čítaní stavu)
             runCatching {
                 val dp = powerDpOf(device, it)
@@ -775,7 +859,10 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
             device.id,
             result.fold(
                 onSuccess = { DeviceState.Online(it) },
-                onFailure = { DeviceState.Error(DeviceClient.describe(it)) },
+                onFailure = {
+                    noteFailure(device.id)
+                    DeviceState.Error(DeviceClient.describe(it), Connectivity.classify(it))
+                },
             ),
         )
     }

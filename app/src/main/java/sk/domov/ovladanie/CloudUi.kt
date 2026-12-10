@@ -341,9 +341,15 @@ fun HelpScreen(onBack: () -> Unit) {
         )
         HelpSection(
             "Keď zariadenie neodpovedá",
-            "Skontroluj, či je telefón na domácej WiFi a zariadenie zapnuté. Appka sama skúsi nájsť novú IP adresu. Ak " +
-                "nepomôže, skontroluj local key (zmení sa po opätovnom spárovaní – stačí Synchronizovať s Tuya cloudom) a " +
-                "verziu protokolu. V routeri je dobré nastaviť zariadeniam pevnú IP adresu.",
+            "Dlaždica ukáže dôvod (Offline · neodpovedá / odmieta spojenie / nesedí kľúč alebo IP), v detaile je aj rada. " +
+                "Skontroluj, či je telefón na domácej WiFi a zariadenie zapnuté.\n" +
+                "Lacné Tuya čipy (LED pásy, žiarovky) zvládnu len jedno lokálne spojenie naraz. Ak je otvorená Tuya / Smart Life appka " +
+                "(aj na druhom telefóne), zavri ju – Domov sa pripojí sám: offline zariadenie skúša samo znova (najprv po 4 s, potom " +
+                "čoraz zriedkavejšie), kým je Domov otvorený na domácej WiFi.\n" +
+                "Appka sama hľadá aj novú IP adresu. Pri „nesedí kľúč alebo IP“ skúsi ešte iné verzie protokolu a nový local key z Tuya " +
+                "cloudu (ak je nastavený) a nové nastavenie uloží, len keď sa s ním zariadenie naozaj pripojí. Ak nepomôže, skontroluj " +
+                "local key (zmení sa po opätovnom spárovaní – stačí Synchronizovať s Tuya cloudom) a verziu protokolu. V routeri je dobré " +
+                "nastaviť zariadeniam pevnú IP adresu.",
         )
         HelpSection(
             "Súkromie",

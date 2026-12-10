@@ -754,6 +754,22 @@ public final class TuyaDevice {
         }
     }
 
+    /**
+     * So zariadením sa dá spojiť, ale nerozumieme si: zlyhalo overenie alebo dešifrovanie (zlý local key), odpoveď má
+     * iný formát (iná verzia protokolu), alebo na tejto IP adrese odpovedá celkom iné zariadenie (router mu pridelil
+     * adresu, ktorú mal predtým naše zariadenie). Appka podľa toho vie, že treba hľadať novú IP, kľúč alebo verziu,
+     * a nie len čakať.
+     */
+    public static final class ProtocolException extends IOException {
+        public ProtocolException(String message) {
+            super(message);
+        }
+
+        public ProtocolException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /** Príkaz podzariadeniu čakajúci na odpoveď brány (jeden naraz na spojenie). */
     private static final class AckWait {
         final String cid;
@@ -951,15 +967,15 @@ public final class TuyaDevice {
 
             Frame r = readFrame(localKey, true);
             if (r.cmd != CMD_NEG_RESP) {
-                throw new IOException("Neočakávaná odpoveď pri nadväzovaní spojenia (cmd " + r.cmd + ")");
+                throw new ProtocolException("Neočakávaná odpoveď pri nadväzovaní spojenia (cmd " + r.cmd + ")");
             }
             if (r.payload.length < 48) {
-                throw new IOException("Príliš krátka odpoveď pri nadväzovaní spojenia – skontroluj local key");
+                throw new ProtocolException("Príliš krátka odpoveď pri nadväzovaní spojenia – skontroluj local key");
             }
             byte[] remoteNonce = Arrays.copyOfRange(r.payload, 0, 16);
             byte[] mac = Arrays.copyOfRange(r.payload, 16, 48);
             if (!MessageDigest.isEqual(mac, hmac(localKey, localNonce))) {
-                throw new IOException("Overenie zlyhalo – skontroluj local key");
+                throw new ProtocolException("Overenie zlyhalo – skontroluj local key");
             }
             send(CMD_NEG_FINISH, hmac(localKey, remoteNonce), false);
 
@@ -1010,11 +1026,11 @@ public final class TuyaDevice {
                     int len = readInt();
                     int tail = proto == 33 ? 4 : 32;
                     if (len < tail + 4 || len > 65536) {
-                        throw new IOException("Neplatná dĺžka rámca");
+                        throw new ProtocolException("Neplatná dĺžka rámca");
                     }
                     byte[] body = readFully(len);
                     if (getInt(body, len - 4) != SUFFIX_55AA) {
-                        throw new IOException("Neplatný koniec rámca");
+                        throw new ProtocolException("Neplatný koniec rámca");
                     }
                     byte[] region = Arrays.copyOfRange(body, 0, len - tail - 4);
                     ByteBuffer hb = ByteBuffer.allocate(16 + region.length);
@@ -1028,7 +1044,7 @@ public final class TuyaDevice {
                         expected = hmac(k, hb.array());
                     }
                     if (!MessageDigest.isEqual(expected, Arrays.copyOfRange(body, len - tail - 4, len - 4))) {
-                        throw new IOException("Neplatný kontrolný súčet rámca – skontroluj local key");
+                        throw new ProtocolException("Neplatný kontrolný súčet rámca – skontroluj local key");
                     }
                     byte[] data = region;
                     if (hasRetcode(data)) {
@@ -1044,11 +1060,11 @@ public final class TuyaDevice {
                     f.cmd = ab.getInt();
                     int len = ab.getInt();
                     if (len < 28 || len > 65536) {
-                        throw new IOException("Neplatná dĺžka rámca");
+                        throw new ProtocolException("Neplatná dĺžka rámca");
                     }
                     byte[] body = readFully(len + 4);
                     if (getInt(body, len) != SUFFIX_6699) {
-                        throw new IOException("Neplatný koniec rámca");
+                        throw new ProtocolException("Neplatný koniec rámca");
                     }
                     Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
                     c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(k, "AES"),
@@ -1061,10 +1077,10 @@ public final class TuyaDevice {
                     }
                     f.payload = stripHeader(data);
                 } else {
-                    throw new IOException("Neznámy formát rámca (0x" + Integer.toHexString(prefix) + ")");
+                    throw new ProtocolException("Neznámy formát rámca (0x" + Integer.toHexString(prefix) + ")");
                 }
             } catch (GeneralSecurityException e) {
-                throw new IOException("Dešifrovanie zlyhalo – skontroluj local key a verziu protokolu", e);
+                throw new ProtocolException("Dešifrovanie zlyhalo – skontroluj local key a verziu protokolu", e);
             }
             return f;
         }
@@ -1148,7 +1164,7 @@ public final class TuyaDevice {
 
     private static byte[] requireBlocks(byte[] data) throws IOException {
         if (data.length % 16 != 0) {
-            throw new IOException("Neplatná odpoveď zariadenia: "
+            throw new ProtocolException("Neplatná odpoveď zariadenia: "
                     + new String(data, StandardCharsets.UTF_8).trim());
         }
         return data;

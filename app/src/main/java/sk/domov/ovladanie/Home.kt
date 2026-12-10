@@ -656,7 +656,8 @@ private fun Tile(
                 )
                 Text(
                     text = when {
-                        offline -> "Offline"
+                        // od 1.84.1 aj dôvod: „Offline · neodpovedá“, „Offline · odmieta spojenie“, „Offline · nesedí kľúč alebo IP“…
+                        offline -> ConnText.tile((state as? DeviceState.Error)?.kind)
                         stale -> lastKnownText(device, values!!, power != null || multi != null, on, meta)
                         else -> tileStatus(device, state)
                     },
@@ -666,7 +667,7 @@ private fun Tile(
                         on -> c.onTileOnMuted
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
-                    maxLines = if (stale) 2 else 1,
+                    maxLines = if (stale || offline) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (lightPercent != null) {

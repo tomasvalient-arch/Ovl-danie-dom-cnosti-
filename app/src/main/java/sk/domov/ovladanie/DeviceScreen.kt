@@ -164,7 +164,7 @@ fun DeviceScreen(
             if (notice != null) NoticeBanner(message = notice, onDismiss = { vm.dismissNotice() })
             when (state) {
                 is DeviceState.Loading -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                is DeviceState.Error -> ErrorBox(message = state.message, onRetry = { vm.refresh(device) })
+                is DeviceState.Error -> ErrorBox(message = state.message, kind = state.kind, onRetry = { vm.refresh(device) })
                 is DeviceState.Online -> DeviceContent(device, state.values, wifiOn, vm, onSettings, onRooms)
             }
         }
@@ -227,16 +227,24 @@ internal fun deviceKindTitle(device: Device, values: Map<String, Any>): String {
 }
 
 @Composable
-private fun ErrorBox(message: String, onRetry: () -> Unit) {
+private fun ErrorBox(message: String, kind: ConnFailure?, onRetry: () -> Unit) {
     DomovCard(color = MaterialTheme.colorScheme.errorContainer, border = MaterialTheme.colorScheme.errorContainer) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Sym.cloudOff, contentDescription = null, tint = MaterialTheme.colorScheme.error)
             Spacer(Modifier.size(12.dp))
-            Text("Zariadenie neodpovedá", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onErrorContainer)
+            Text(
+                text = when (kind) {
+                    ConnFailure.MISMATCH -> "Zariadenie odpovedá, ale nerozumieme si"
+                    ConnFailure.DEVICE -> "Zariadenie vrátilo chybu"
+                    else -> "Zariadenie neodpovedá"
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
         }
         Text(message, color = MaterialTheme.colorScheme.onErrorContainer)
         Text(
-            text = "Skontroluj IP adresu, local key a verziu protokolu v nastaveniach (ikona vpravo hore).",
+            text = ConnText.advice(kind),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onErrorContainer,
         )
